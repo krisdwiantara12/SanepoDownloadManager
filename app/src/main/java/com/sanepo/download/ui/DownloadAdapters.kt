@@ -4,6 +4,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
@@ -14,6 +15,8 @@ import com.sanepo.download.engine.DownloadUtils
 import com.sanepo.download.model.DownloadStatus
 import com.sanepo.download.model.DownloadTask
 import com.sanepo.download.model.GrabbedMediaItem
+import com.sanepo.download.model.PageLinkItem
+import java.util.Locale
 
 class DownloadTaskAdapter(
     private val onPrimaryAction: (DownloadTask) -> Unit,
@@ -62,10 +65,12 @@ class DownloadTaskAdapter(
         ) {
             val ctx = itemView.context
             tvFileName.text = task.fileName
+            val lowerExt = task.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
 
             val segLabel = when {
                 task.isHlsStream -> "HLS Stream"
                 task.supportsResume -> "${task.segments.size.coerceAtLeast(1)} segmen"
+                task.totalBytes <= 0L && task.status == DownloadStatus.QUEUED -> "${task.requestedConnections} segmen"
                 else -> "1 koneksi"
             }
             val sizeLabel = if (task.totalBytes > 0L) {
@@ -84,7 +89,10 @@ class DownloadTaskAdapter(
             val chipColor = when (task.status) {
                 DownloadStatus.COMPLETED -> R.color.status_live
                 DownloadStatus.FAILED -> R.color.status_err
-                DownloadStatus.PAUSED, DownloadStatus.PAUSED_WAITING_WIFI -> R.color.status_warn
+                DownloadStatus.PAUSED,
+                DownloadStatus.PAUSED_WAITING_WIFI,
+                DownloadStatus.PAUSED_WAITING_NETWORK,
+                DownloadStatus.PAUSED_LOW_BATTERY -> R.color.status_warn
                 else -> R.color.accent_ink
             }
             tvChip.setTextColor(ContextCompat.getColor(ctx, chipColor))
@@ -98,8 +106,14 @@ class DownloadTaskAdapter(
                     "Tersimpan di Download/SanepoDM/${task.category.subFolder}"
                 DownloadStatus.PAUSED_WAITING_WIFI ->
                     "Menunggu koneksi Wi-Fi tersambung"
+                DownloadStatus.PAUSED_WAITING_NETWORK ->
+                    "Menunggu sinyal internet pulih otomatis"
+                DownloadStatus.PAUSED_LOW_BATTERY ->
+                    task.errorMessage ?: "Menunggu pengisi daya / baterai cukup"
                 DownloadStatus.SCHEDULED ->
                     "Terjadwal mulai otomatis"
+                DownloadStatus.QUEUED ->
+                    if (task.retryCount > 0) "Mencoba ulang otomatis ke-${task.retryCount}..." else task.status.label
                 DownloadStatus.FAILED ->
                     "Terhenti pada $pct% (data bagian tersimpan)"
                 else ->
@@ -108,9 +122,16 @@ class DownloadTaskAdapter(
 
             btnPrimary.text = when (task.status) {
                 DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.PROBING, DownloadStatus.SCHEDULED -> "Jeda"
-                DownloadStatus.PAUSED, DownloadStatus.PAUSED_WAITING_WIFI -> "Lanjut"
+                DownloadStatus.PAUSED,
+                DownloadStatus.PAUSED_WAITING_WIFI,
+                DownloadStatus.PAUSED_WAITING_NETWORK,
+                DownloadStatus.PAUSED_LOW_BATTERY -> "Lanjut"
                 DownloadStatus.FAILED -> "Perbarui Link"
-                DownloadStatus.COMPLETED -> "Buka File"
+                DownloadStatus.COMPLETED -> when (lowerExt) {
+                    "apk" -> "Pasang APK"
+                    "zip" -> "Isi / Ekstrak"
+                    else -> "Buka File"
+                }
                 DownloadStatus.ASSEMBLING -> "Proses..."
             }
             btnPrimary.isEnabled = task.status != DownloadStatus.ASSEMBLING
@@ -118,7 +139,7 @@ class DownloadTaskAdapter(
             btnSecondary.setOnClickListener { onDetailAction(task) }
             itemView.setOnClickListener { onDetailAction(task) }
 
-            if (!task.errorMessage.isNullOrBlank() && task.status == DownloadStatus.FAILED) {
+            if (!task.errorMessage.isNullOrBlank() && (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.PAUSED_WAITING_NETWORK)) {
                 tvErrorNote.visibility = View.VISIBLE
                 tvErrorNote.text = task.errorMessage
             } else {
@@ -161,6 +182,50 @@ class GrabbedMediaAdapter(
             val streamTag = if (item.isHls) "HLS Stream M3U8" else if (item.contentLength > 0L) DownloadUtils.formatBytes(item.contentLength) else item.mimeType
             tvMeta.text = "${item.category.label} · $streamTag"
             btnDownload.setOnClickListener { onDownload(item) }
+        }
+    }
+}
+
+class PageLinkAdapter(
+    private val onSelectionChanged: () -> Unit
+) : RecyclerView.Adapter<PageLinkAdapter.Holder>() {
+
+    private val visibleItems = mutableListOf<PageLinkItem>()
+
+    fun submitVisible(items: List<PageLinkItem>) {
+        visibleItems.clear()
+        visibleItems.addAll(items)
+        notifyDataSetChanged()
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+        val v = LayoutInflater.from(parent.context).inflate(R.layout.item_page_link, parent, false)
+        return Holder(v)
+    }
+
+    override fun onBindViewHolder(holder: Holder, position: Int) {
+        holder.bind(visibleItems[position]) {
+            notifyItemChanged(position)
+            onSelectionChanged()
+        }
+    }
+
+    override fun getItemCount(): Int = visibleItems.size
+
+    class Holder(view: View) : RecyclerView.ViewHolder(view) {
+        private val cbSelect: CheckBox = view.findViewById(R.id.cbPageLinkSelect)
+        private val tvName: TextView = view.findViewById(R.id.tvPageLinkName)
+        private val tvUrl: TextView = view.findViewById(R.id.tvPageLinkUrl)
+
+        fun bind(item: PageLinkItem, onToggle: () -> Unit) {
+            cbSelect.isChecked = item.selected
+            tvName.text = item.fileName
+            val extBadge = item.extension.uppercase(Locale.ROOT).ifBlank { "LINK" }
+            tvUrl.text = "${item.category.label} [$extBadge] · ${item.url}"
+            itemView.setOnClickListener {
+                item.selected = !item.selected
+                onToggle()
+            }
         }
     }
 }

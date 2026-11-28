@@ -12,8 +12,13 @@ import com.sanepo.download.model.SegmentState
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 object DownloadStore {
 
@@ -34,10 +39,19 @@ object DownloadStore {
     private const val KEY_CLIPBOARD_MON = "clipboard_monitor"
     private const val KEY_STOP_DONE = "stop_queue_done"
     private const val KEY_STOP_TIME = "scheduled_stop_min"
+    private const val KEY_DYNAMIC_SPLIT = "dynamic_seg_split"
+    private const val KEY_BATTERY_GUARD = "battery_guard"
+    private const val KEY_CHARGING_ONLY = "charging_only"
 
     private val mainHandler: Handler? by lazy {
         runCatching { Looper.getMainLooper()?.let { Handler(it) } }.getOrNull()
     }
+    private val diskIoExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "SanepoDmDiskWriter").apply { isDaemon = true }
+    }
+    private val diskDirty = AtomicBoolean(false)
+    private var scheduledFlush: ScheduledFuture<*>? = null
+
     private val observers = CopyOnWriteArraySet<Observer>()
     private val writeLock = Any()
     private val tasks = CopyOnWriteArrayList<DownloadTask>()
@@ -55,9 +69,6 @@ object DownloadStore {
     @Volatile
     private var lastNotifyMs = 0L
 
-    @Volatile
-    private var lastDiskSaveMs = 0L
-
     fun init(context: Context) {
         if (initialized) return
         synchronized(writeLock) {
@@ -67,6 +78,10 @@ object DownloadStore {
             settings = loadSettings(ctx)
             loadTasksFromDisk(ctx)
             initialized = true
+            val validIds = tasks.map { it.id }.toSet()
+            diskIoExecutor.execute {
+                StorageExportHelper.cleanupOrphanPartFiles(ctx, validIds)
+            }
         }
     }
 
@@ -90,7 +105,10 @@ object DownloadStore {
                 when (it.status) {
                     DownloadStatus.DOWNLOADING, DownloadStatus.ASSEMBLING, DownloadStatus.PROBING -> 0
                     DownloadStatus.QUEUED, DownloadStatus.SCHEDULED -> 1
-                    DownloadStatus.PAUSED, DownloadStatus.PAUSED_WAITING_WIFI -> 2
+                    DownloadStatus.PAUSED,
+                    DownloadStatus.PAUSED_WAITING_WIFI,
+                    DownloadStatus.PAUSED_WAITING_NETWORK,
+                    DownloadStatus.PAUSED_LOW_BATTERY -> 2
                     DownloadStatus.FAILED -> 3
                     DownloadStatus.COMPLETED -> 4
                 }
@@ -99,6 +117,21 @@ object DownloadStore {
     }
 
     fun getTaskById(id: String): DownloadTask? = tasks.firstOrNull { it.id == id }
+
+    fun findExistingTaskByUrl(rawUrl: String): DownloadTask? {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty()) return null
+        return tasks.firstOrNull { it.url.equals(clean, ignoreCase = false) }
+    }
+
+    fun hasActiveOrRunnableWork(): Boolean {
+        return tasks.any {
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.QUEUED ||
+                it.status == DownloadStatus.PROBING ||
+                it.status == DownloadStatus.ASSEMBLING
+        }
+    }
 
     fun getSettings(): GlobalDmSettings = settings
 
@@ -113,6 +146,116 @@ object DownloadStore {
         notifyObservers(forceImmediate = true)
     }
 
+    /** Creates and persists a new download task directly in DownloadStore without requiring a bound Service. */
+    fun createNewTask(
+        context: Context,
+        url: String,
+        fileName: String,
+        totalBytes: Long,
+        mimeType: String,
+        supportsResume: Boolean,
+        isHlsStream: Boolean,
+        connections: Int,
+        referer: String? = null,
+        cookieHeader: String? = null,
+        userAgent: String? = null,
+        scheduledAtMs: Long? = null,
+        startImmediately: Boolean = true
+    ): DownloadTask {
+        init(context)
+        val cleanName = DownloadUtils.sanitizeFileName(fileName)
+        val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(cleanName, mimeType)
+        val cat = DownloadUtils.classifyCategory(cleanName, effectiveMime)
+        val taskId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val partFile = StorageExportHelper.allocatePartFile(context, taskId)
+        val conns = connections.coerceIn(1, 16)
+        // Leave segments empty when totalBytes is unknown so worker always probes and unlocks multi-segment acceleration
+        val plannedSegments = when {
+            isHlsStream -> emptyList()
+            totalBytes > 0L && supportsResume -> DownloadUtils.planSegments(totalBytes, conns)
+            totalBytes > 0L -> DownloadUtils.planSegments(totalBytes, 1)
+            else -> emptyList()
+        }
+        val initialStatus = when {
+            scheduledAtMs != null && scheduledAtMs > System.currentTimeMillis() -> DownloadStatus.SCHEDULED
+            startImmediately -> DownloadStatus.QUEUED
+            else -> DownloadStatus.PAUSED
+        }
+        val task = DownloadTask(
+            id = taskId,
+            url = url.trim(),
+            referer = referer?.ifBlank { null },
+            cookieHeader = cookieHeader?.ifBlank { null },
+            userAgent = userAgent?.ifBlank { null },
+            fileName = cleanName,
+            mimeType = effectiveMime,
+            category = cat,
+            totalBytes = totalBytes,
+            supportsResume = supportsResume,
+            isHlsStream = isHlsStream,
+            requestedConnections = conns,
+            segments = plannedSegments,
+            status = initialStatus,
+            scheduledAtMs = scheduledAtMs,
+            partFilePath = partFile.absolutePath
+        )
+        addOrUpdateTask(task, saveToDisk = true, forceUi = true)
+        return task
+    }
+
+    fun createBatchTasks(
+        context: Context,
+        urls: List<String>,
+        connections: Int,
+        referer: String? = null,
+        cookieHeader: String? = null,
+        userAgent: String? = null
+    ): Int {
+        init(context)
+        var added = 0
+        val cleanConns = connections.coerceIn(1, 16)
+        synchronized(writeLock) {
+            for (rawUrl in urls) {
+                val url = rawUrl.trim()
+                if (!DownloadUtils.isHttpUrl(url)) continue
+                val isHls = DownloadUtils.isHlsUrlOrMime(url, null)
+                val guessName = DownloadUtils.resolveFileName(url, null, null, isHls)
+                val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(
+                    guessName,
+                    if (isHls) "application/vnd.apple.mpegurl" else "application/octet-stream"
+                )
+                val taskId = UUID.randomUUID().toString().replace("-", "").take(12)
+                val partFile = StorageExportHelper.allocatePartFile(context, taskId)
+                val task = DownloadTask(
+                    id = taskId,
+                    url = url,
+                    referer = referer?.ifBlank { null },
+                    cookieHeader = cookieHeader?.ifBlank { null },
+                    userAgent = userAgent?.ifBlank { null },
+                    fileName = guessName,
+                    mimeType = effectiveMime,
+                    category = DownloadUtils.classifyCategory(guessName, effectiveMime),
+                    totalBytes = -1L,
+                    supportsResume = false,
+                    isHlsStream = isHls,
+                    requestedConnections = cleanConns,
+                    segments = emptyList(),
+                    status = DownloadStatus.QUEUED,
+                    partFilePath = partFile.absolutePath
+                )
+                tasks.add(0, task)
+                added++
+            }
+            if (added > 0) {
+                scheduleDiskFlushLocked(immediate = true)
+            }
+        }
+        if (added > 0) {
+            notifyObservers(forceImmediate = true)
+        }
+        return added
+    }
+
     fun addOrUpdateTask(task: DownloadTask, saveToDisk: Boolean = true, forceUi: Boolean = true) {
         synchronized(writeLock) {
             val idx = tasks.indexOfFirst { it.id == task.id }
@@ -121,7 +264,7 @@ object DownloadStore {
             } else {
                 tasks.add(0, task)
             }
-            if (saveToDisk) persistTasksThrottled(force = forceUi)
+            if (saveToDisk) scheduleDiskFlushLocked(immediate = forceUi)
         }
         notifyObservers(forceImmediate = forceUi)
     }
@@ -133,7 +276,7 @@ object DownloadStore {
             if (idx < 0) return null
             updated = tasks[idx].transform()
             tasks[idx] = updated
-            if (saveToDisk) persistTasksThrottled(force = forceUi)
+            if (saveToDisk) scheduleDiskFlushLocked(immediate = forceUi)
         }
         notifyObservers(forceImmediate = forceUi)
         return updated
@@ -144,18 +287,16 @@ object DownloadStore {
         synchronized(writeLock) {
             val idx = tasks.indexOfFirst { it.id == id }
             removed = if (idx >= 0) tasks.removeAt(idx) else null
-            persistTasksThrottled(force = true)
+            scheduleDiskFlushLocked(immediate = true)
         }
-        if (removed != null && removed.partFilePath.isNotBlank()) {
-            try {
-                File(removed.partFilePath).delete()
-            } catch (_: Throwable) {
-            }
-        }
-        if (deletePartAndFile && removed != null && !removed.outputUriOrPath.isNullOrBlank() && !removed.outputUriOrPath.startsWith("content://")) {
-            try {
-                File(removed.outputUriOrPath).delete()
-            } catch (_: Throwable) {
+        if (removed != null) {
+            diskIoExecutor.execute {
+                if (removed.partFilePath.isNotBlank()) {
+                    runCatching { File(removed.partFilePath).delete() }
+                }
+                if (deletePartAndFile && !removed.outputUriOrPath.isNullOrBlank() && !removed.outputUriOrPath.startsWith("content://")) {
+                    runCatching { File(removed.outputUriOrPath).delete() }
+                }
             }
         }
         notifyObservers(forceImmediate = true)
@@ -166,7 +307,7 @@ object DownloadStore {
             val keep = tasks.filter { it.status != DownloadStatus.COMPLETED }
             tasks.clear()
             tasks.addAll(keep)
-            persistTasksThrottled(force = true)
+            scheduleDiskFlushLocked(immediate = true)
         }
         notifyObservers(forceImmediate = true)
     }
@@ -177,7 +318,7 @@ object DownloadStore {
             grabbedMedia[existingIdx] = item
         } else {
             grabbedMedia.add(0, item)
-            while (grabbedMedia.size > 40) {
+            while (grabbedMedia.size > 60) {
                 grabbedMedia.removeAt(grabbedMedia.size - 1)
             }
         }
@@ -193,22 +334,40 @@ object DownloadStore {
 
     fun flushToDiskNow() {
         val ctx = appContext ?: return
+        val snapshot: List<DownloadTask>
         synchronized(writeLock) {
-            writeTasksFile(ctx, tasks.toList())
+            scheduledFlush?.cancel(false)
+            scheduledFlush = null
+            diskDirty.set(false)
+            snapshot = tasks.toList()
         }
+        writeTasksFile(ctx, snapshot)
     }
 
-    private fun persistTasksThrottled(force: Boolean) {
+    private fun scheduleDiskFlushLocked(immediate: Boolean) {
         val ctx = appContext ?: return
-        val now = System.currentTimeMillis()
-        if (!force && now - lastDiskSaveMs < 1500L) return
-        lastDiskSaveMs = now
-        writeTasksFile(ctx, tasks.toList())
+        diskDirty.set(true)
+        if (immediate) {
+            scheduledFlush?.cancel(false)
+            scheduledFlush = null
+            val snapshot = tasks.toList()
+            diskDirty.set(false)
+            diskIoExecutor.execute {
+                writeTasksFile(ctx, snapshot)
+            }
+        } else if (scheduledFlush == null || scheduledFlush?.isDone == true) {
+            scheduledFlush = diskIoExecutor.schedule({
+                if (diskDirty.compareAndSet(true, false)) {
+                    val snapshot = synchronized(writeLock) { tasks.toList() }
+                    writeTasksFile(ctx, snapshot)
+                }
+            }, 1500L, TimeUnit.MILLISECONDS)
+        }
     }
 
     private fun notifyObservers(forceImmediate: Boolean) {
         val now = System.currentTimeMillis()
-        if (!forceImmediate && now - lastNotifyMs < 220L) return
+        if (!forceImmediate && now - lastNotifyMs < 240L) return
         lastNotifyMs = now
         val taskCopy = getTasksSorted()
         val settingsSnap = settings
@@ -228,8 +387,11 @@ object DownloadStore {
             speedLimitKbps = p.getInt(KEY_SPEED_LIMIT, 0).coerceAtLeast(0),
             wifiOnly = p.getBoolean(KEY_WIFI_ONLY, false),
             clipboardMonitorEnabled = p.getBoolean(KEY_CLIPBOARD_MON, false),
-            stopWhenQueueDone = p.getBoolean(KEY_STOP_DONE, false),
-            scheduledStopMinutesOfDay = p.getInt(KEY_STOP_TIME, -1)
+            stopWhenQueueDone = p.getBoolean(KEY_STOP_DONE, true),
+            scheduledStopMinutesOfDay = p.getInt(KEY_STOP_TIME, -1),
+            dynamicSegmentSplit = p.getBoolean(KEY_DYNAMIC_SPLIT, true),
+            batteryGuardEnabled = p.getBoolean(KEY_BATTERY_GUARD, true),
+            chargingOnly = p.getBoolean(KEY_CHARGING_ONLY, false)
         )
     }
 
@@ -243,6 +405,9 @@ object DownloadStore {
             .putBoolean(KEY_CLIPBOARD_MON, s.clipboardMonitorEnabled)
             .putBoolean(KEY_STOP_DONE, s.stopWhenQueueDone)
             .putInt(KEY_STOP_TIME, s.scheduledStopMinutesOfDay)
+            .putBoolean(KEY_DYNAMIC_SPLIT, s.dynamicSegmentSplit)
+            .putBoolean(KEY_BATTERY_GUARD, s.batteryGuardEnabled)
+            .putBoolean(KEY_CHARGING_ONLY, s.chargingOnly)
             .apply()
     }
 
@@ -256,16 +421,16 @@ object DownloadStore {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val task = decodeTaskJson(obj) ?: continue
-                // Recover tasks that were running before app/device restart cleanly as PAUSED or QUEUED
                 val recoveredStatus = when (task.status) {
                     DownloadStatus.DOWNLOADING, DownloadStatus.ASSEMBLING, DownloadStatus.PROBING ->
-                        if (task.supportsResume) DownloadStatus.PAUSED else DownloadStatus.FAILED
+                        if (task.supportsResume || task.totalBytes <= 0L) DownloadStatus.PAUSED else DownloadStatus.FAILED
                     else -> task.status
                 }
                 loaded.add(
                     task.copy(
                         status = recoveredStatus,
                         speedBytesPerSec = 0L,
+                        etaSeconds = -1L,
                         activeConnections = 0,
                         segments = task.segments.map { it.copy(active = false) }
                     )
@@ -309,6 +474,8 @@ object DownloadStore {
         obj.put("conn", task.requestedConnections)
         obj.put("st", task.status.name)
         task.errorMessage?.let { obj.put("err", it) }
+        obj.put("rc", task.retryCount)
+        task.nextRetryAtMs?.let { obj.put("nrt", it) }
         task.scheduledAtMs?.let { obj.put("sched", it) }
         obj.put("part", task.partFilePath)
         task.outputUriOrPath?.let { obj.put("out", it) }
@@ -356,9 +523,9 @@ object DownloadStore {
             DownloadTask(
                 id = id,
                 url = url,
-                referer = obj.optString("ref").takeIf { it.isNotBlank() },
-                cookieHeader = obj.optString("ck").takeIf { it.isNotBlank() },
-                userAgent = obj.optString("ua").takeIf { it.isNotBlank() },
+                referer = obj.optString("ref").takeIf { it.isNotEmpty() },
+                cookieHeader = obj.optString("ck").takeIf { it.isNotEmpty() },
+                userAgent = obj.optString("ua").takeIf { it.isNotEmpty() },
                 fileName = name,
                 mimeType = obj.optString("mime", "application/octet-stream"),
                 category = cat,
@@ -366,16 +533,18 @@ object DownloadStore {
                 downloadedBytes = obj.optLong("done", 0L),
                 supportsResume = obj.optBoolean("res", false),
                 isHlsStream = obj.optBoolean("hls", false),
-                requestedConnections = obj.optInt("conn", 8),
+                requestedConnections = obj.optInt("conn", 8).coerceIn(1, 16),
+                segments = segs,
                 status = st,
-                errorMessage = obj.optString("err").takeIf { it.isNotBlank() },
+                errorMessage = obj.optString("err").takeIf { it.isNotEmpty() },
+                retryCount = obj.optInt("rc", 0),
+                nextRetryAtMs = if (obj.has("nrt")) obj.optLong("nrt") else null,
                 scheduledAtMs = if (obj.has("sched")) obj.optLong("sched") else null,
-                partFilePath = obj.optString("part"),
-                outputUriOrPath = obj.optString("out").takeIf { it.isNotBlank() },
-                sha256Hex = obj.optString("sha").takeIf { it.isNotBlank() },
+                partFilePath = obj.optString("part", ""),
+                outputUriOrPath = obj.optString("out").takeIf { it.isNotEmpty() },
+                sha256Hex = obj.optString("sha").takeIf { it.isNotEmpty() },
                 createdAtMs = obj.optLong("cts", System.currentTimeMillis()),
-                completedAtMs = if (obj.has("dts")) obj.optLong("dts") else null,
-                segments = segs
+                completedAtMs = if (obj.has("dts")) obj.optLong("dts") else null
             )
         } catch (_: Throwable) {
             null

@@ -1,6 +1,8 @@
 package com.sanepo.download.engine
 
 import com.sanepo.download.model.DownloadCategory
+import com.sanepo.download.model.DownloadStatus
+import com.sanepo.download.model.DownloadTask
 import com.sanepo.download.model.SegmentState
 import java.net.URL
 import java.net.URLDecoder
@@ -46,6 +48,33 @@ object DownloadUtils {
             mime == "application/x-mpegurl"
     }
 
+    /** Protects origin session cookies from leaking to unrelated third-party CDNs across HTTP redirects. */
+    fun isSameOrSubdomain(originUrl: String, targetUrl: String): Boolean {
+        return try {
+            val h1 = URL(originUrl).host.lowercase(Locale.ROOT).trimEnd('.')
+            val h2 = URL(targetUrl).host.lowercase(Locale.ROOT).trimEnd('.')
+            if (h1.isEmpty() || h2.isEmpty()) return false
+            if (h1 == h2) return true
+            if (h2.endsWith(".$h1") || h1.endsWith(".$h2")) return true
+            val parts1 = h1.split('.')
+            val parts2 = h2.split('.')
+            if (parts1.size >= 2 && parts2.size >= 2) {
+                val root1 = parts1.takeLast(2).joinToString(".")
+                val root2 = parts2.takeLast(2).joinToString(".")
+                val multiPartTlds = setOf("co.id", "ac.id", "go.id", "or.id", "co.uk", "com.au", "co.jp")
+                if (root1 == root2 && !multiPartTlds.contains(root1)) {
+                    return true
+                }
+                if (parts1.size >= 3 && parts2.size >= 3 && multiPartTlds.contains(root1)) {
+                    return parts1.takeLast(3) == parts2.takeLast(3)
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun classifyCategory(fileName: String, mimeType: String? = null): DownloadCategory {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         when {
@@ -64,6 +93,18 @@ object DownloadUtils {
             mime.contains("pdf") || mime.startsWith("text/") || mime.contains("document") || mime.contains("sheet") -> DownloadCategory.DOCUMENT
             else -> DownloadCategory.OTHER
         }
+    }
+
+    fun isDownloadableDocumentOrMediaUrl(rawUrl: String): Boolean {
+        val cleanPath = rawUrl.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+        val ext = cleanPath.substringAfterLast('.', "")
+        if (ext.isEmpty() || ext.length > 8) return false
+        return VIDEO_EXTS.contains(ext) ||
+            MUSIC_EXTS.contains(ext) ||
+            DOC_EXTS.contains(ext) ||
+            PROG_EXTS.contains(ext) ||
+            ARCHIVE_EXTS.contains(ext) ||
+            ext == "m3u8"
     }
 
     fun resolveFileName(
@@ -93,7 +134,6 @@ object DownloadUtils {
 
     fun extractFilenameFromContentDisposition(header: String?): String? {
         if (header.isNullOrBlank()) return null
-        // Match RFC 5987 filename*=UTF-8''encoded_name first
         val extRegex = Pattern.compile("""filename\*\s*=\s*(?:[A-Za-z0-9_\-]+'')?([^;\r\n]+)""", Pattern.CASE_INSENSITIVE)
         val extMatcher = extRegex.matcher(header)
         if (extMatcher.find()) {
@@ -141,7 +181,7 @@ object DownloadUtils {
 
     fun planSegments(totalBytes: Long, requestedConnections: Int, minChunkSize: Long = 262_144L): List<SegmentState> {
         if (totalBytes <= 0L) {
-            return listOf(SegmentState(index = 0, startByte = 0L, endByte = -1L, downloadedBytes = 0L))
+            return emptyList()
         }
         val maxUseful = maxOf(1, (totalBytes / minChunkSize).toInt())
         val count = requestedConnections.coerceIn(1, 16).coerceAtMost(maxUseful)
@@ -159,13 +199,52 @@ object DownloadUtils {
         return out
     }
 
+    /**
+     * Computes PC-IDM style dynamic work-stealing split for the largest remaining segment.
+     * Returns (victimIndex, Pair(updatedVictimSegment, stolenTailSegment)) or null if none qualifies.
+     */
+    fun computeDynamicSegmentSplit(
+        segments: List<SegmentState>,
+        minRemainingToSplit: Long = 2L * 1024 * 1024,
+        maxSegments: Int = 16
+    ): Pair<Int, Pair<SegmentState, SegmentState>>? {
+        if (segments.size >= maxSegments || segments.isEmpty()) return null
+        var bestIdx = -1
+        var bestRemaining = 0L
+        for (i in segments.indices) {
+            val rem = segments[i].remainingBytes()
+            if (rem >= minRemainingToSplit && rem > bestRemaining) {
+                bestRemaining = rem
+                bestIdx = i
+            }
+        }
+        if (bestIdx < 0) return null
+        val victim = segments[bestIdx]
+        val currentCursor = victim.startByte + victim.downloadedBytes
+        val keepHalf = bestRemaining / 2L
+        val newVictimEnd = currentCursor + keepHalf - 1L
+        val stolenStart = newVictimEnd + 1L
+        if (newVictimEnd < currentCursor || stolenStart > victim.endByte) return null
+
+        val shrunkVictim = victim.copy(endByte = newVictimEnd)
+        val newTail = SegmentState(
+            index = segments.size,
+            startByte = stolenStart,
+            endByte = victim.endByte,
+            downloadedBytes = 0L,
+            active = true
+        )
+        return bestIdx to (shrunkVictim to newTail)
+    }
+
     /** Expands wildcard numeric ranges like `https://host/part-[01..05].zip` or splits pasted lines into valid HTTP URLs. */
-    fun expandBatchUrls(input: String, maxUrls: Int = 50): List<String> {
+    fun expandBatchUrls(input: String, maxUrls: Int = 100): List<String> {
         val out = linkedSetOf<String>()
         val lines = input.split('\n', '\r')
         val rangeRegex = Regex("""\[(\d+)\.\.(\d+)]""")
         for (rawLine in lines) {
             val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
             if (!isHttpUrl(line)) continue
             val m = rangeRegex.find(line)
             if (m != null) {
@@ -190,8 +269,22 @@ object DownloadUtils {
         return out.toList()
     }
 
+    fun formatUrlExportList(tasks: List<DownloadTask>, onlyIncomplete: Boolean = false): String {
+        val filtered = if (onlyIncomplete) {
+            tasks.filter { it.status != DownloadStatus.COMPLETED }
+        } else {
+            tasks
+        }
+        return buildString {
+            appendLine("# Daftar Tautan Sanepo Download Manager")
+            for (t in filtered) {
+                appendLine(t.url)
+            }
+        }.trimEnd()
+    }
+
     fun formatBytes(bytes: Long): String {
-        if (bytes < 0L) return "Ukuran tidak diketahui"
+        if (bytes < 0L) return "Ukuran belum diketahui"
         if (bytes < 1024L) return "$bytes B"
         val kb = bytes / 1024.0
         if (kb < 1024.0) return "%.1f KB".format(Locale.US, kb)

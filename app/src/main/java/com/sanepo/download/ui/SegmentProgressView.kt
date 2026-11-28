@@ -56,7 +56,10 @@ class SegmentProgressView @JvmOverloads constructor(
         val activeFillColor = when (status) {
             DownloadStatus.COMPLETED -> cLive
             DownloadStatus.FAILED -> cErr
-            DownloadStatus.PAUSED, DownloadStatus.PAUSED_WAITING_WIFI -> cWarn
+            DownloadStatus.PAUSED,
+            DownloadStatus.PAUSED_WAITING_WIFI,
+            DownloadStatus.PAUSED_WAITING_NETWORK,
+            DownloadStatus.PAUSED_LOW_BATTERY -> cWarn
             else -> cAccent
         }
 

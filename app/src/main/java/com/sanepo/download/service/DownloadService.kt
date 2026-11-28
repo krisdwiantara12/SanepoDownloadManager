@@ -1,12 +1,18 @@
 package com.sanepo.download.service
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -25,14 +31,16 @@ import com.sanepo.download.R
 import com.sanepo.download.engine.DownloadStore
 import com.sanepo.download.engine.DownloadUtils
 import com.sanepo.download.engine.DownloadWorkerRunner
+import com.sanepo.download.engine.NetworkPowerHelper
 import com.sanepo.download.engine.SpeedLimiter
 import com.sanepo.download.engine.StorageExportHelper
 import com.sanepo.download.model.DownloadStatus
 import com.sanepo.download.model.DownloadTask
 import com.sanepo.download.ui.MainActivity
 import java.util.Calendar
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class DownloadService : Service() {
 
@@ -44,35 +52,199 @@ class DownloadService : Service() {
         const val ACTION_START = "com.sanepo.download.action.START"
         const val ACTION_PAUSE_ALL = "com.sanepo.download.action.PAUSE_ALL"
         const val ACTION_STOP_IDLE = "com.sanepo.download.action.STOP"
+        const val ACTION_DAILY_STOP_ALARM = "com.sanepo.download.action.DAILY_STOP_ALARM"
+        const val ACTION_CONDITION_MET = "com.sanepo.download.action.CONDITION_MET"
 
         private const val CHANNEL_PROGRESS = "sanepo_dm_progress"
         private const val CHANNEL_DONE = "sanepo_dm_done"
         private const val NOTIF_ID = 5201
 
+        private const val REQ_ALARM_START_TASK = 5301
+        private const val REQ_ALARM_DAILY_STOP = 5302
+
+        private const val JOB_ID_WAIT_WIFI = 5401
+        private const val JOB_ID_WAIT_NET = 5402
+        private const val JOB_ID_WAIT_POWER = 5403
+
+        private val completedNotifSeq = AtomicInteger(6000)
+
         fun start(context: Context) {
-            val intent = Intent(context, DownloadService::class.java).setAction(ACTION_START)
-            ContextCompat.startForegroundService(context, intent)
+            wakeup(context, ACTION_START)
+        }
+
+        fun wakeup(context: Context, action: String = ACTION_START) {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, DownloadService::class.java).setAction(action)
+            try {
+                if (action == ACTION_START || action == ACTION_CONDITION_MET) {
+                    ContextCompat.startForegroundService(appCtx, intent)
+                } else {
+                    appCtx.startService(intent)
+                }
+            } catch (_: Throwable) {
+                runCatching { ContextCompat.startForegroundService(appCtx, intent) }
+            }
+        }
+
+        /** Starts service ONLY if there is active/queued work; otherwise syncs passive OS alarms/jobs at 0% idle battery. */
+        fun wakeupIfNeeded(context: Context) {
+            val appCtx = context.applicationContext
+            DownloadStore.init(appCtx)
+            syncSystemAlarmsAndWakeJobs(appCtx)
+            if (DownloadStore.hasActiveOrRunnableWork()) {
+                wakeup(appCtx, ACTION_START)
+            }
+        }
+
+        fun syncSystemAlarmsAndWakeJobs(context: Context) {
+            val appCtx = context.applicationContext
+            val tasks = DownloadStore.getTasksSorted()
+            val settings = DownloadStore.getSettings()
+            val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+
+            // 1. Earliest scheduled task start alarm
+            if (alarmManager != null) {
+                val nextSchedMs = tasks
+                    .filter { it.status == DownloadStatus.SCHEDULED && (it.scheduledAtMs ?: 0L) > 0L }
+                    .mapNotNull { it.scheduledAtMs }
+                    .minOrNull()
+                val startPending = PendingIntent.getBroadcast(
+                    appCtx,
+                    REQ_ALARM_START_TASK,
+                    Intent(appCtx, ScheduleAlarmReceiver::class.java).setAction(ACTION_START),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                if (nextSchedMs != null) {
+                    val triggerAt = maxOf(System.currentTimeMillis() + 1000L, nextSchedMs)
+                    alarmManager.setWindow(AlarmManager.RTC_WAKEUP, triggerAt, 30_000L, startPending)
+                } else {
+                    alarmManager.cancel(startPending)
+                }
+
+                // 2. Daily scheduled stop alarm
+                val stopPending = PendingIntent.getBroadcast(
+                    appCtx,
+                    REQ_ALARM_DAILY_STOP,
+                    Intent(appCtx, ScheduleAlarmReceiver::class.java).setAction(ACTION_DAILY_STOP_ALARM),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                if (settings.scheduledStopMinutesOfDay >= 0 && tasks.any {
+                        it.status == DownloadStatus.DOWNLOADING ||
+                            it.status == DownloadStatus.QUEUED ||
+                            it.status == DownloadStatus.SCHEDULED
+                    }
+                ) {
+                    val cal = Calendar.getInstance().apply {
+                        set(Calendar.HOUR_OF_DAY, settings.scheduledStopMinutesOfDay / 60)
+                        set(Calendar.MINUTE, settings.scheduledStopMinutesOfDay % 60)
+                        set(Calendar.SECOND, 0)
+                        set(Calendar.MILLISECOND, 0)
+                        if (timeInMillis <= System.currentTimeMillis()) {
+                            add(Calendar.DAY_OF_YEAR, 1)
+                        }
+                    }
+                    alarmManager.setWindow(AlarmManager.RTC_WAKEUP, cal.timeInMillis, 30_000L, stopPending)
+                } else {
+                    alarmManager.cancel(stopPending)
+                }
+            }
+
+            // 3. OS JobScheduler wake triggers for Wi-Fi, Internet recovery, and Charging guard
+            val scheduler = appCtx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+            val comp = ComponentName(appCtx, DownloadWakeJobService::class.java)
+
+            if (tasks.any { it.status == DownloadStatus.PAUSED_WAITING_WIFI }) {
+                val job = JobInfo.Builder(JOB_ID_WAIT_WIFI, comp)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
+                    .build()
+                runCatching { scheduler.schedule(job) }
+            } else {
+                scheduler.cancel(JOB_ID_WAIT_WIFI)
+            }
+
+            if (tasks.any { it.status == DownloadStatus.PAUSED_WAITING_NETWORK }) {
+                val job = JobInfo.Builder(JOB_ID_WAIT_NET, comp)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .build()
+                runCatching { scheduler.schedule(job) }
+            } else {
+                scheduler.cancel(JOB_ID_WAIT_NET)
+            }
+
+            if (tasks.any { it.status == DownloadStatus.PAUSED_LOW_BATTERY }) {
+                val jobBuilder = JobInfo.Builder(JOB_ID_WAIT_POWER, comp)
+                    .setRequiresCharging(true)
+                runCatching { scheduler.schedule(jobBuilder.build()) }
+            } else {
+                scheduler.cancel(JOB_ID_WAIT_POWER)
+            }
         }
     }
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val controlExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SanepoDmControl").apply { isDaemon = true }
+    }
     private val speedLimiter = SpeedLimiter()
     private val activeRunners = ConcurrentHashMap<String, DownloadWorkerRunner>()
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var powerReceiverRegistered = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var foregroundRunning = false
-    private var lastStopScheduleMinuteKey = -1
+    private var activeClientBindings = 0
+    private var lastNotifSignature: String? = null
+    private var tickerScheduled = false
 
-    private val schedulerTicker = object : Runnable {
+    private val progressTicker = object : Runnable {
         override fun run() {
-            checkSchedulesAndPumpQueue()
-            mainHandler.postDelayed(this, 1000L)
+            tickerScheduled = false
+            if (activeRunners.isNotEmpty()) {
+                updateNotificationState(force = false)
+                tickerScheduled = true
+                mainHandler.postDelayed(this, 1000L)
+            }
         }
     }
 
-    override fun onBind(intent: Intent?): IBinder = binder
+    private val retryPumpRunnable = Runnable {
+        checkSchedulesAndPumpQueue()
+    }
+
+    private val idleShutdownRunnable = Runnable {
+        if (activeRunners.isEmpty() && !hasImmediateRunnableTasks()) {
+            releaseWakeLock()
+            stopForegroundCompat()
+            syncSystemAlarmsAndWakeJobs(this)
+            if (activeClientBindings <= 0) {
+                stopSelf()
+            }
+        }
+    }
+
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            mainHandler.post { checkSchedulesAndPumpQueue() }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder {
+        activeClientBindings++
+        mainHandler.removeCallbacks(idleShutdownRunnable)
+        return binder
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        activeClientBindings = (activeClientBindings - 1).coerceAtLeast(0)
+        scheduleIdleShutdownIfQuiet()
+        return true
+    }
+
+    override fun onRebind(intent: Intent?) {
+        activeClientBindings++
+        mainHandler.removeCallbacks(idleShutdownRunnable)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -81,12 +253,21 @@ class DownloadService : Service() {
         speedLimiter.setLimitKbps(DownloadStore.getSettings().speedLimitKbps)
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         registerNetworkMonitor()
-        mainHandler.post(schedulerTicker)
+        registerPowerMonitor()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PAUSE_ALL -> pauseAllDownloads()
+            ACTION_PAUSE_ALL -> {
+                pauseAllDownloads()
+                scheduleIdleShutdownIfQuiet()
+                return START_NOT_STICKY
+            }
+            ACTION_DAILY_STOP_ALARM -> {
+                pauseAllDownloads()
+                scheduleIdleShutdownIfQuiet()
+                return START_NOT_STICKY
+            }
             ACTION_STOP_IDLE -> {
                 pauseAllDownloads()
                 stopForegroundCompat()
@@ -94,16 +275,20 @@ class DownloadService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
+                // Satisfy Android ForegroundService 5-second contract when started via startForegroundService,
+                // then immediately drop foreground & stopSelf if no active work remains.
                 ensureForeground()
                 checkSchedulesAndPumpQueue()
             }
         }
-        return START_STICKY
+        return if (activeRunners.isNotEmpty()) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        controlExecutor.shutdownNow()
         unregisterNetworkMonitor()
+        unregisterPowerMonitor()
         for (runner in activeRunners.values) {
             runner.pause(DownloadStatus.PAUSED)
         }
@@ -127,59 +312,28 @@ class DownloadService : Service() {
         scheduledAtMs: Long? = null,
         startImmediately: Boolean = true
     ): DownloadTask {
-        val cleanName = DownloadUtils.sanitizeFileName(fileName)
-        val cat = DownloadUtils.classifyCategory(cleanName, mimeType)
-        val taskId = UUID.randomUUID().toString().replace("-", "").take(12)
-        val partFile = StorageExportHelper.allocatePartFile(this, taskId)
-        val conns = connections.coerceIn(1, 16)
-        val plannedSegments = when {
-            isHlsStream -> emptyList()
-            totalBytes > 0L && supportsResume -> DownloadUtils.planSegments(totalBytes, conns)
-            else -> DownloadUtils.planSegments(totalBytes, 1)
-        }
-        val initialStatus = when {
-            scheduledAtMs != null && scheduledAtMs > System.currentTimeMillis() -> DownloadStatus.SCHEDULED
-            startImmediately -> DownloadStatus.QUEUED
-            else -> DownloadStatus.PAUSED
-        }
-        val task = DownloadTask(
-            id = taskId,
-            url = url.trim(),
+        val task = DownloadStore.createNewTask(
+            context = this,
+            url = url,
+            fileName = fileName,
+            totalBytes = totalBytes,
+            mimeType = mimeType,
+            supportsResume = supportsResume,
+            isHlsStream = isHlsStream,
+            connections = connections,
             referer = referer,
             cookieHeader = cookieHeader,
             userAgent = userAgent,
-            fileName = cleanName,
-            mimeType = mimeType,
-            category = cat,
-            totalBytes = totalBytes,
-            supportsResume = supportsResume,
-            isHlsStream = isHlsStream,
-            requestedConnections = conns,
-            segments = plannedSegments,
-            status = initialStatus,
             scheduledAtMs = scheduledAtMs,
-            partFilePath = partFile.absolutePath
+            startImmediately = startImmediately
         )
-        DownloadStore.addOrUpdateTask(task, saveToDisk = true, forceUi = true)
-        ensureForeground()
         checkSchedulesAndPumpQueue()
         return task
     }
 
     fun enqueueBatchUrls(urls: List<String>, connections: Int) {
-        for (url in urls) {
-            val guessName = DownloadUtils.resolveFileName(url, null, null, DownloadUtils.isHlsUrlOrMime(url, null))
-            enqueueNewTask(
-                url = url,
-                fileName = guessName,
-                totalBytes = -1L,
-                mimeType = "application/octet-stream",
-                supportsResume = false,
-                isHlsStream = DownloadUtils.isHlsUrlOrMime(url, null),
-                connections = connections,
-                startImmediately = true
-            )
-        }
+        DownloadStore.createBatchTasks(this, urls, connections)
+        checkSchedulesAndPumpQueue()
     }
 
     fun pauseTask(taskId: String) {
@@ -188,32 +342,37 @@ class DownloadService : Service() {
             runner.pause(DownloadStatus.PAUSED)
         } else {
             DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-                if (status == DownloadStatus.QUEUED || status == DownloadStatus.SCHEDULED || status == DownloadStatus.PAUSED_WAITING_WIFI) {
-                    copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, activeConnections = 0)
+                if (status != DownloadStatus.COMPLETED && status != DownloadStatus.FAILED) {
+                    copy(
+                        status = DownloadStatus.PAUSED,
+                        nextRetryAtMs = null,
+                        speedBytesPerSec = 0L,
+                        activeConnections = 0
+                    )
                 } else this
             }
         }
-        updateNotificationState()
+        syncSystemAlarmsAndWakeJobs(this)
+        updateNotificationState(force = true)
+        scheduleIdleShutdownIfQuiet()
     }
 
     fun resumeTask(taskId: String) {
         val task = DownloadStore.getTaskById(taskId) ?: return
         if (task.status == DownloadStatus.COMPLETED) return
-        val settings = DownloadStore.getSettings()
-        if (settings.wifiOnly && !isWifiConnected()) {
-            DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-                copy(status = DownloadStatus.PAUSED_WAITING_WIFI, errorMessage = null)
-            }
-            return
-        }
         DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-            copy(status = DownloadStatus.QUEUED, errorMessage = null, scheduledAtMs = null)
+            copy(
+                status = DownloadStatus.QUEUED,
+                errorMessage = null,
+                retryCount = 0,
+                nextRetryAtMs = null,
+                scheduledAtMs = null
+            )
         }
-        ensureForeground()
         checkSchedulesAndPumpQueue()
     }
 
-    /** Replaces an expired CDN download address while keeping all downloaded segment checkpoints intact. */
+    /** Safely waits for any prior runner on taskId to exit RandomAccessFile before resuming on the refreshed URL. */
     fun refreshDownloadAddress(
         taskId: String,
         newUrl: String,
@@ -221,19 +380,30 @@ class DownloadService : Service() {
         cookieHeader: String? = null,
         userAgent: String? = null
     ) {
-        activeRunners[taskId]?.pause(DownloadStatus.PAUSED)
-        DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-            copy(
-                url = newUrl.trim(),
-                referer = referer?.ifBlank { null } ?: this.referer,
-                cookieHeader = cookieHeader?.ifBlank { null } ?: this.cookieHeader,
-                userAgent = userAgent?.ifBlank { null } ?: this.userAgent,
-                errorMessage = null,
-                status = DownloadStatus.QUEUED
-            )
+        val existingRunner = activeRunners[taskId]
+        existingRunner?.pause(DownloadStatus.PAUSED)
+        controlExecutor.execute {
+            existingRunner?.awaitStopped(3500L)
+            if (existingRunner != null && activeRunners[taskId] === existingRunner) {
+                activeRunners.remove(taskId)
+            }
+            DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                copy(
+                    url = newUrl.trim(),
+                    referer = referer?.ifBlank { null } ?: this.referer,
+                    cookieHeader = cookieHeader?.ifBlank { null } ?: this.cookieHeader,
+                    userAgent = userAgent?.ifBlank { null } ?: this.userAgent,
+                    errorMessage = null,
+                    retryCount = 0,
+                    nextRetryAtMs = null,
+                    status = DownloadStatus.QUEUED
+                )
+            }
+            mainHandler.post {
+                wakeup(this@DownloadService, ACTION_START)
+                checkSchedulesAndPumpQueue()
+            }
         }
-        ensureForeground()
-        checkSchedulesAndPumpQueue()
     }
 
     fun pauseAllDownloads() {
@@ -241,58 +411,72 @@ class DownloadService : Service() {
             runner.pause(DownloadStatus.PAUSED)
         }
         for (task in DownloadStore.getTasksSorted()) {
-            if (task.status == DownloadStatus.QUEUED || task.status == DownloadStatus.PAUSED_WAITING_WIFI) {
+            if (task.status == DownloadStatus.QUEUED ||
+                task.status == DownloadStatus.PAUSED_WAITING_WIFI ||
+                task.status == DownloadStatus.PAUSED_WAITING_NETWORK ||
+                task.status == DownloadStatus.PAUSED_LOW_BATTERY
+            ) {
                 DownloadStore.mutateTask(task.id, saveToDisk = false, forceUi = false) {
-                    copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, activeConnections = 0)
+                    copy(
+                        status = DownloadStatus.PAUSED,
+                        nextRetryAtMs = null,
+                        speedBytesPerSec = 0L,
+                        activeConnections = 0
+                    )
                 }
             }
         }
         DownloadStore.flushToDiskNow()
-        updateNotificationState()
+        syncSystemAlarmsAndWakeJobs(this)
+        updateNotificationState(force = true)
+        scheduleIdleShutdownIfQuiet()
     }
 
     fun resumeAllDownloads() {
-        val settings = DownloadStore.getSettings()
-        val target = if (settings.wifiOnly && !isWifiConnected()) {
-            DownloadStatus.PAUSED_WAITING_WIFI
-        } else {
-            DownloadStatus.QUEUED
-        }
         for (task in DownloadStore.getTasksSorted()) {
-            if (task.status == DownloadStatus.PAUSED || task.status == DownloadStatus.PAUSED_WAITING_WIFI) {
+            if (task.status == DownloadStatus.PAUSED ||
+                task.status == DownloadStatus.PAUSED_WAITING_WIFI ||
+                task.status == DownloadStatus.PAUSED_WAITING_NETWORK ||
+                task.status == DownloadStatus.PAUSED_LOW_BATTERY
+            ) {
                 DownloadStore.mutateTask(task.id, saveToDisk = false, forceUi = false) {
-                    copy(status = target, errorMessage = null)
+                    copy(status = DownloadStatus.QUEUED, errorMessage = null, retryCount = 0, nextRetryAtMs = null)
                 }
             }
         }
         DownloadStore.flushToDiskNow()
-        ensureForeground()
+        wakeup(this, ACTION_START)
         checkSchedulesAndPumpQueue()
     }
 
     fun deleteTask(taskId: String, deleteOutputFile: Boolean) {
-        activeRunners[taskId]?.cancelAndDelete()
-        activeRunners.remove(taskId)
-        DownloadStore.removeTask(taskId, deletePartAndFile = deleteOutputFile)
-        updateNotificationState()
+        val oldRunner = activeRunners.remove(taskId)
+        oldRunner?.cancelAndDelete()
+        controlExecutor.execute {
+            oldRunner?.awaitStopped(2000L)
+            DownloadStore.removeTask(taskId, deletePartAndFile = deleteOutputFile)
+            mainHandler.post {
+                syncSystemAlarmsAndWakeJobs(this@DownloadService)
+                updateNotificationState(force = true)
+                scheduleIdleShutdownIfQuiet()
+            }
+        }
     }
 
     fun applySettingsChanged() {
         val settings = DownloadStore.getSettings()
         speedLimiter.setLimitKbps(settings.speedLimitKbps)
-        if (settings.wifiOnly && !isWifiConnected()) {
-            pauseActiveForWifiWait()
-        }
+        syncSystemAlarmsAndWakeJobs(this)
         checkSchedulesAndPumpQueue()
     }
 
     private fun checkSchedulesAndPumpQueue() {
+        mainHandler.removeCallbacks(retryPumpRunnable)
         val settings = DownloadStore.getSettings()
         val nowMs = System.currentTimeMillis()
-        val tasks = DownloadStore.getTasksSorted()
 
-        // 1. Trigger any scheduled start times that arrived
-        for (task in tasks) {
+        // 1. Activate any scheduled tasks whose timestamp arrived
+        for (task in DownloadStore.getTasksSorted()) {
             val sched = task.scheduledAtMs ?: continue
             if (task.status == DownloadStatus.SCHEDULED && sched <= nowMs) {
                 DownloadStore.mutateTask(task.id, saveToDisk = true, forceUi = true) {
@@ -301,52 +485,81 @@ class DownloadService : Service() {
             }
         }
 
-        // 2. Check daily scheduled stop time (HH:mm)
-        if (settings.scheduledStopMinutesOfDay >= 0) {
-            val cal = Calendar.getInstance()
-            val curMinute = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-            if (curMinute == settings.scheduledStopMinutesOfDay && lastStopScheduleMinuteKey != curMinute) {
-                lastStopScheduleMinuteKey = curMinute
-                pauseAllDownloads()
-                return
-            } else if (curMinute != settings.scheduledStopMinutesOfDay) {
-                lastStopScheduleMinuteKey = -1
-            }
-        }
-
-        // 3. Enforce Wi-Fi Only guard
-        val wifiReady = isWifiConnected()
-        if (settings.wifiOnly && !wifiReady) {
-            pauseActiveForWifiWait()
-            updateNotificationState()
+        // 2. Enforce Smart Battery & Charging Guard
+        val (powerBlocked, powerReason) = NetworkPowerHelper.checkPowerRestriction(this, settings)
+        if (powerBlocked) {
+            pauseActiveWithCondition(DownloadStatus.PAUSED_LOW_BATTERY, powerReason)
+            syncSystemAlarmsAndWakeJobs(this)
+            updateNotificationState(force = true)
+            scheduleIdleShutdownIfQuiet()
             return
-        } else if (wifiReady) {
-            // Auto-resume tasks waiting for Wi-Fi
+        } else {
             for (task in DownloadStore.getTasksSorted()) {
-                if (task.status == DownloadStatus.PAUSED_WAITING_WIFI) {
-                    DownloadStore.mutateTask(task.id, saveToDisk = false, forceUi = false) {
-                        copy(status = DownloadStatus.QUEUED)
+                if (task.status == DownloadStatus.PAUSED_LOW_BATTERY) {
+                    DownloadStore.mutateTask(task.id, saveToDisk = false, forceUi = true) {
+                        copy(status = DownloadStatus.QUEUED, errorMessage = null)
                     }
                 }
             }
         }
 
-        // 4. Launch queued workers up to maxConcurrentDownloads
-        val maxSlots = settings.maxConcurrentDownloads.coerceIn(1, 5)
-        if (activeRunners.size < maxSlots) {
-            val queued = DownloadStore.getTasksSorted()
-                .filter { it.status == DownloadStatus.QUEUED && !activeRunners.containsKey(it.id) }
-                .sortedBy { it.createdAtMs }
-            for (next in queued) {
-                if (activeRunners.size >= maxSlots) break
-                startRunnerForTask(next.id)
+        // 3. Enforce Internet & Wi-Fi Only Guard
+        val hasInternet = NetworkPowerHelper.hasActiveInternet(this)
+        val wifiReady = NetworkPowerHelper.isWifiOrEthernetConnected(this)
+
+        if (settings.wifiOnly && !wifiReady) {
+            pauseActiveWithCondition(DownloadStatus.PAUSED_WAITING_WIFI, "Menunggu koneksi Wi-Fi tersambung")
+            syncSystemAlarmsAndWakeJobs(this)
+            updateNotificationState(force = true)
+            scheduleIdleShutdownIfQuiet()
+            return
+        }
+
+        if (hasInternet) {
+            for (task in DownloadStore.getTasksSorted()) {
+                val shouldWakeNet = task.status == DownloadStatus.PAUSED_WAITING_NETWORK ||
+                    (task.status == DownloadStatus.PAUSED_WAITING_WIFI && (!settings.wifiOnly || wifiReady))
+                if (shouldWakeNet) {
+                    DownloadStore.mutateTask(task.id, saveToDisk = false, forceUi = true) {
+                        copy(status = DownloadStatus.QUEUED, errorMessage = null, retryCount = 0, nextRetryAtMs = null)
+                    }
+                }
             }
         }
 
-        updateNotificationState()
+        // 4. Launch ready QUEUED tasks up to maxConcurrentDownloads, scheduling single timer for any backoff retry
+        val maxSlots = settings.maxConcurrentDownloads.coerceIn(1, 5)
+        var earliestFutureRetryMs: Long? = null
+        val queuedCandidates = DownloadStore.getTasksSorted()
+            .filter { it.status == DownloadStatus.QUEUED && !activeRunners.containsKey(it.id) }
+            .sortedBy { it.createdAtMs }
+
+        for (candidate in queuedCandidates) {
+            val retryAt = candidate.nextRetryAtMs
+            if (retryAt != null && retryAt > nowMs) {
+                if (earliestFutureRetryMs == null || retryAt < earliestFutureRetryMs) {
+                    earliestFutureRetryMs = retryAt
+                }
+                continue
+            }
+            if (activeRunners.size < maxSlots) {
+                startRunnerForTask(candidate.id)
+            }
+        }
+
+        if (earliestFutureRetryMs != null) {
+            val delayMs = (earliestFutureRetryMs - nowMs).coerceAtLeast(250L)
+            mainHandler.postDelayed(retryPumpRunnable, delayMs)
+        }
+
+        syncSystemAlarmsAndWakeJobs(this)
+        ensureTickerState()
+        updateNotificationState(force = false)
+        scheduleIdleShutdownIfQuiet()
     }
 
     private fun startRunnerForTask(taskId: String) {
+        mainHandler.removeCallbacks(idleShutdownRunnable)
         acquireWakeLock()
         ensureForeground()
         val runner = DownloadWorkerRunner(
@@ -360,43 +573,57 @@ class DownloadService : Service() {
                 }
                 mainHandler.post {
                     checkSchedulesAndPumpQueue()
-                    if (activeRunners.isEmpty() && DownloadStore.getTasksSorted().none { it.status == DownloadStatus.QUEUED }) {
-                        releaseWakeLock()
-                        if (DownloadStore.getSettings().stopWhenQueueDone) {
-                            DownloadStore.updateSettings { copy(stopWhenQueueDone = false) }
-                        }
-                    }
                 }
             }
         )
         activeRunners[taskId] = runner
         runner.start()
+        ensureTickerState()
     }
 
-    private fun pauseActiveForWifiWait() {
+    private fun ensureTickerState() {
+        if (activeRunners.isNotEmpty() && !tickerScheduled) {
+            tickerScheduled = true
+            mainHandler.postDelayed(progressTicker, 1000L)
+        } else if (activeRunners.isEmpty() && tickerScheduled) {
+            tickerScheduled = false
+            mainHandler.removeCallbacks(progressTicker)
+        }
+    }
+
+    private fun hasImmediateRunnableTasks(): Boolean {
+        val now = System.currentTimeMillis()
+        return DownloadStore.getTasksSorted().any { task ->
+            task.status == DownloadStatus.DOWNLOADING ||
+                task.status == DownloadStatus.PROBING ||
+                task.status == DownloadStatus.ASSEMBLING ||
+                (task.status == DownloadStatus.QUEUED && ((task.nextRetryAtMs ?: 0L) - now) <= 25_000L)
+        }
+    }
+
+    private fun scheduleIdleShutdownIfQuiet() {
+        mainHandler.removeCallbacks(idleShutdownRunnable)
+        if (activeRunners.isEmpty() && !hasImmediateRunnableTasks()) {
+            mainHandler.postDelayed(idleShutdownRunnable, 1200L)
+        }
+    }
+
+    private fun pauseActiveWithCondition(targetStatus: DownloadStatus, reason: String?) {
         for (runner in activeRunners.values) {
-            runner.pause(DownloadStatus.PAUSED_WAITING_WIFI)
+            runner.pause(targetStatus, reason)
         }
         for (task in DownloadStore.getTasksSorted()) {
             if (task.status == DownloadStatus.QUEUED) {
-                DownloadStore.mutateTask(task.id, saveToDisk = false, forceUi = false) {
-                    copy(status = DownloadStatus.PAUSED_WAITING_WIFI, speedBytesPerSec = 0L, activeConnections = 0)
+                DownloadStore.mutateTask(task.id, saveToDisk = false, forceUi = true) {
+                    copy(
+                        status = targetStatus,
+                        errorMessage = reason,
+                        nextRetryAtMs = null,
+                        speedBytesPerSec = 0L,
+                        activeConnections = 0
+                    )
                 }
             }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun isWifiConnected(): Boolean {
-        val cm = connectivityManager ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val active = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(active) ?: return false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        } else {
-            val info = cm.activeNetworkInfo
-            info?.isConnected == true && info.type == ConnectivityManager.TYPE_WIFI
         }
     }
 
@@ -417,33 +644,47 @@ class DownloadService : Service() {
             }
         }
         networkCallback = cb
-        try {
-            cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
-        } catch (_: Throwable) {
-        }
+        runCatching { cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb) }
     }
 
     private fun unregisterNetworkMonitor() {
         val cm = connectivityManager ?: return
         val cb = networkCallback ?: return
-        try {
-            cm.unregisterNetworkCallback(cb)
-        } catch (_: Throwable) {
-        }
+        runCatching { cm.unregisterNetworkCallback(cb) }
         networkCallback = null
     }
 
+    private fun registerPowerMonitor() {
+        if (powerReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_LOW)
+            addAction(Intent.ACTION_BATTERY_OKAY)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
+        runCatching {
+            registerReceiver(powerReceiver, filter)
+            powerReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterPowerMonitor() {
+        if (!powerReceiverRegistered) return
+        runCatching { unregisterReceiver(powerReceiver) }
+        powerReceiverRegistered = false
+    }
+
     private fun ensureForeground() {
-        val notif = buildProgressNotification()
+        val (notif, sig) = buildProgressNotificationWithSig()
+        lastNotifSignature = sig
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
                 foregroundRunning = true
             } catch (_: Throwable) {
-                try {
+                runCatching {
                     startForeground(NOTIF_ID, notif)
                     foregroundRunning = true
-                } catch (_: Throwable) {
                 }
             }
         } else {
@@ -453,7 +694,9 @@ class DownloadService : Service() {
     }
 
     private fun stopForegroundCompat() {
+        if (!foregroundRunning) return
         foregroundRunning = false
+        lastNotifSignature = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -462,20 +705,27 @@ class DownloadService : Service() {
         }
     }
 
-    private fun updateNotificationState() {
+    private fun updateNotificationState(force: Boolean) {
         if (!foregroundRunning) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             return
         }
+        val (notif, sig) = buildProgressNotificationWithSig()
+        if (!force && sig == lastNotifSignature) return
+        lastNotifSignature = sig
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        nm.notify(NOTIF_ID, buildProgressNotification())
+        nm.notify(NOTIF_ID, notif)
     }
 
-    private fun buildProgressNotification(): Notification {
+    private fun buildProgressNotificationWithSig(): Pair<Notification, String> {
         val tasks = DownloadStore.getTasksSorted()
-        val running = tasks.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.ASSEMBLING }
+        val running = tasks.filter {
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.ASSEMBLING ||
+                it.status == DownloadStatus.PROBING
+        }
         val totalSpeed = running.sumOf { it.speedBytesPerSec }
         val openIntent = PendingIntent.getActivity(
             this,
@@ -492,12 +742,15 @@ class DownloadService : Service() {
         val title = if (running.isNotEmpty()) {
             "Mengunduh ${running.size} file (${DownloadUtils.formatSpeed(totalSpeed)})"
         } else {
-            val waiting = tasks.count { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.SCHEDULED }
-            if (waiting > 0) "$waiting file dalam antrean" else "Sanepo Download Manager Siaga"
+            val waiting = tasks.count { it.status == DownloadStatus.QUEUED }
+            if (waiting > 0) "$waiting file dalam antrean" else "Menyelesaikan antrean..."
         }
         val body = running.firstOrNull()?.let {
-            "${it.fileName} · ${it.overallPercent()}% (${it.activeConnections} koneksi)"
-        } ?: "Siap menangkap tautan & mempercepat unduhan"
+            "${it.fileName} · ${it.overallPercent()}% (${it.activeConnections.coerceAtLeast(1)} koneksi)"
+        } ?: "Sanepo Download Manager"
+
+        val avgPct = if (running.isNotEmpty()) running.map { it.overallPercent() }.average().toInt() else -1
+        val sig = "$title|$body|$avgPct"
 
         val builder = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
             .setSmallIcon(R.drawable.ic_dm_arrow)
@@ -508,11 +761,10 @@ class DownloadService : Service() {
             .setContentIntent(openIntent)
 
         if (running.isNotEmpty()) {
-            val avgPct = running.map { it.overallPercent() }.average().toInt()
-            builder.setProgress(100, avgPct, avgPct == 0)
+            builder.setProgress(100, avgPct.coerceAtLeast(0), avgPct <= 0)
             builder.addAction(0, "Jeda Semua", pauseIntent)
         }
-        return builder.build()
+        return builder.build() to sig
     }
 
     private fun postCompletedNotification(task: DownloadTask) {
@@ -522,12 +774,13 @@ class DownloadService : Service() {
             return
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val notifId = completedNotifSeq.incrementAndGet()
         val openFileIntent = task.outputUriOrPath?.let {
-            StorageExportHelper.buildOpenFileIntent(this, it, task.mimeType)
+            StorageExportHelper.buildOpenFileIntent(this, it, task.mimeType, task.fileName)
         } ?: Intent(this, MainActivity::class.java)
         val pending = PendingIntent.getActivity(
             this,
-            task.id.hashCode(),
+            notifId,
             openFileIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -538,7 +791,7 @@ class DownloadService : Service() {
             .setAutoCancel(true)
             .setContentIntent(pending)
             .build()
-        nm.notify(task.id.hashCode() + 6000, notif)
+        nm.notify(notifId, notif)
     }
 
     private fun createNotificationChannels() {

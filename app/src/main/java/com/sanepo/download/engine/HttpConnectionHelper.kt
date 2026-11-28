@@ -8,7 +8,7 @@ import java.net.URL
 object HttpConnectionHelper {
 
     const val DEFAULT_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 SanepoDM/1.0"
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 SanepoDM/1.1"
 
     fun openWithRedirects(
         initialUrl: String,
@@ -22,9 +22,24 @@ object HttpConnectionHelper {
         readTimeoutMs: Int = 25_000,
         maxRedirects: Int = 8
     ): Pair<HttpURLConnection, String> {
-        var currentUrl = initialUrl.trim()
+        val originClean = initialUrl.trim()
+        var currentUrl = originClean
         var redirects = 0
+        val redirectCookiesByRoot = HashMap<String, MutableList<String>>()
+
         while (true) {
+            val hostKey = runCatching { URL(currentUrl).host.lowercase() }.getOrDefault("")
+            val collectedCookies = redirectCookiesByRoot[hostKey]?.joinToString("; ")
+            val effectiveCookie = buildString {
+                if (!cookieHeader.isNullOrBlank() && DownloadUtils.isSameOrSubdomain(originClean, currentUrl)) {
+                    append(cookieHeader.trim())
+                }
+                if (!collectedCookies.isNullOrBlank()) {
+                    if (isNotEmpty()) append("; ")
+                    append(collectedCookies)
+                }
+            }.ifBlank { null }
+
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = connectTimeoutMs
@@ -35,10 +50,22 @@ object HttpConnectionHelper {
                 setRequestProperty("Accept", acceptHeader ?: "*/*")
                 setRequestProperty("Accept-Encoding", "identity")
                 if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
-                if (!cookieHeader.isNullOrBlank()) setRequestProperty("Cookie", cookieHeader)
+                if (!effectiveCookie.isNullOrBlank()) setRequestProperty("Cookie", effectiveCookie)
                 if (!rangeHeader.isNullOrBlank()) setRequestProperty("Range", rangeHeader)
             }
             conn.connect()
+
+            val setCookies = conn.headerFields["Set-Cookie"] ?: conn.headerFields["set-cookie"]
+            if (!setCookies.isNullOrEmpty() && hostKey.isNotEmpty()) {
+                val list = redirectCookiesByRoot.getOrPut(hostKey) { mutableListOf() }
+                for (rawCookie in setCookies) {
+                    val pair = rawCookie.substringBefore(';').trim()
+                    if (pair.isNotEmpty() && !list.contains(pair)) {
+                        list.add(pair)
+                    }
+                }
+            }
+
             val code = conn.responseCode
             if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                 code == HttpURLConnection.HTTP_MOVED_TEMP ||
@@ -71,7 +98,6 @@ object HttpConnectionHelper {
         var totalBytes = -1L
         var supportsResume = false
 
-        // Try Range GET bytes=0-0 first on CDNs because many media hosts return exact Content-Range AND fail HEAD
         var conn: HttpURLConnection? = null
         try {
             val (opened, finalUrl) = openWithRedirects(
@@ -93,10 +119,14 @@ object HttpConnectionHelper {
                 supportsResume = true
                 val cr = conn.getHeaderField("Content-Range")
                 totalBytes = parseTotalFromContentRange(cr) ?: contentLengthLongCompat(conn)
+                runCatching { conn.inputStream?.close() }
             } else if (code in 200..299) {
                 totalBytes = contentLengthLongCompat(conn)
                 val ar = conn.getHeaderField("Accept-Ranges")
                 supportsResume = ar?.contains("bytes", ignoreCase = true) == true
+                // Abort immediately without reading body if server ignored Range and sent 200 OK
+                conn.disconnect()
+                conn = null
             } else if (code == HttpURLConnection.HTTP_FORBIDDEN || code == HttpURLConnection.HTTP_UNAUTHORIZED || code == 416) {
                 conn.disconnect()
                 conn = null
@@ -123,7 +153,9 @@ object HttpConnectionHelper {
 
         val isHls = DownloadUtils.isHlsUrlOrMime(resolvedUrl, contentType)
         val fileName = DownloadUtils.resolveFileName(resolvedUrl, contentDisposition, contentType, isHls)
-        val category = DownloadUtils.classifyCategory(fileName, contentType)
+        val rawMime = contentType?.substringBefore(';')?.trim().orEmpty()
+        val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(fileName, rawMime)
+        val category = DownloadUtils.classifyCategory(fileName, effectiveMime)
 
         var variants = emptyList<com.sanepo.download.model.HlsVariant>()
         if (isHls) {
@@ -154,7 +186,7 @@ object HttpConnectionHelper {
         return UrlProbeResult(
             resolvedUrl = resolvedUrl,
             fileName = fileName,
-            mimeType = contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" },
+            mimeType = effectiveMime,
             category = category,
             totalBytes = totalBytes,
             supportsResume = if (isHls) true else supportsResume,

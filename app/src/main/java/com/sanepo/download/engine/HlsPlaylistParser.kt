@@ -12,6 +12,7 @@ data class HlsKeyInfo(
 
 data class HlsMediaSegment(
     val index: Int,
+    val mediaSequence: Long,
     val url: String,
     val durationSec: Double,
     val keyInfo: HlsKeyInfo?
@@ -20,6 +21,7 @@ data class HlsMediaSegment(
 data class HlsParseOutcome(
     val isMasterPlaylist: Boolean,
     val variants: List<HlsVariant> = emptyList(),
+    val initMapUrl: String? = null,
     val segments: List<HlsMediaSegment> = emptyList()
 )
 
@@ -64,12 +66,20 @@ object HlsPlaylistParser {
 
         val segments = mutableListOf<HlsMediaSegment>()
         var currentKey: HlsKeyInfo? = null
+        var initMapUrl: String? = null
         var nextDuration = 0.0
-        var seqIndex = 0
+        var seqIndex = 0L
         for (line in lines) {
             when {
                 line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
-                    seqIndex = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                    seqIndex = line.substringAfter(':').trim().toLongOrNull() ?: 0L
+                }
+                line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
+                    val uriRaw = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+                        .find(line)?.groupValues?.get(1)
+                    if (!uriRaw.isNullOrBlank() && initMapUrl == null) {
+                        initMapUrl = resolveRelativeUrl(baseUrl, uriRaw)
+                    }
                 }
                 line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
                     currentKey = parseKeyLine(baseUrl, line)
@@ -82,6 +92,7 @@ object HlsPlaylistParser {
                     segments.add(
                         HlsMediaSegment(
                             index = segments.size,
+                            mediaSequence = seqIndex,
                             url = segUrl,
                             durationSec = nextDuration,
                             keyInfo = currentKey
@@ -92,7 +103,20 @@ object HlsPlaylistParser {
                 }
             }
         }
-        return HlsParseOutcome(isMasterPlaylist = false, segments = segments)
+        return HlsParseOutcome(
+            isMasterPlaylist = false,
+            initMapUrl = initMapUrl,
+            segments = segments
+        )
+    }
+
+    /** RFC 8216 Section 5.2: Default AES-128 IV is big-endian binary representation of media sequence number. */
+    fun sequenceToIvBytes(seq: Long): ByteArray {
+        val iv = ByteArray(16)
+        for (i in 0 until 8) {
+            iv[15 - i] = ((seq ushr (i * 8)) and 0xFFL).toByte()
+        }
+        return iv
     }
 
     private fun parseKeyLine(baseUrl: String, line: String): HlsKeyInfo {

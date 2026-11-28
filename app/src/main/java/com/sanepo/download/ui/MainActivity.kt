@@ -30,9 +30,11 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -54,13 +56,16 @@ import com.sanepo.download.engine.DownloadStore
 import com.sanepo.download.engine.DownloadUtils
 import com.sanepo.download.engine.HttpConnectionHelper
 import com.sanepo.download.engine.StorageExportHelper
+import com.sanepo.download.engine.ZipArchiveHelper
 import com.sanepo.download.model.DownloadCategory
 import com.sanepo.download.model.DownloadStatus
 import com.sanepo.download.model.DownloadTask
 import com.sanepo.download.model.GlobalDmSettings
 import com.sanepo.download.model.GrabbedMediaItem
+import com.sanepo.download.model.PageLinkItem
 import com.sanepo.download.model.UrlProbeResult
 import com.sanepo.download.service.DownloadService
+import org.json.JSONArray
 import java.net.URLEncoder
 import java.util.Calendar
 import java.util.Locale
@@ -71,7 +76,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private enum class Tab { DOWNLOADS, BROWSER, CATEGORIES }
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private val probeExecutor = Executors.newCachedThreadPool()
+    private val probeExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "SanepoDmUiWorker").apply { isDaemon = true }
+    }
 
     private var currentTab = Tab.DOWNLOADS
     private var selectedCategoryFilter: DownloadCategory? = null
@@ -80,6 +87,11 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private var downloadService: DownloadService? = null
     private var serviceBound = false
     private var browserInitialized = false
+    private var activityResumed = false
+    private var pendingRefreshTaskId: String? = null
+
+    @Volatile
+    private var browserUserAgent: String = HttpConnectionHelper.DEFAULT_USER_AGENT
 
     private lateinit var taskAdapter: DownloadTaskAdapter
 
@@ -102,27 +114,78 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
     private lateinit var etBrowserUrl: EditText
     private lateinit var progressWebLoad: ProgressBar
+    private lateinit var bannerRefreshLinkMode: View
+    private lateinit var tvRefreshLinkInfo: TextView
+    private lateinit var btnCancelRefreshMode: Button
     private lateinit var bannerWebError: View
     private lateinit var tvWebErrorMsg: TextView
     private lateinit var webViewGrabber: WebView
     private lateinit var tvGrabberCount: TextView
+    private lateinit var btnScanAllPageLinks: Button
     private lateinit var btnOpenGrabbedList: Button
 
     private lateinit var categoryStatsContainer: LinearLayout
     private lateinit var tvSetSegVal: TextView
     private lateinit var tvSetConcVal: TextView
+    private lateinit var cbDynamicSplit: CheckBox
     private lateinit var btnSpeedLimitPicker: Button
     private lateinit var cbWifiOnly: CheckBox
+    private lateinit var cbBatteryGuard: CheckBox
+    private lateinit var cbChargingOnly: CheckBox
     private lateinit var cbClipboardWatch: CheckBox
     private lateinit var cbStopQueueDone: CheckBox
     private lateinit var btnPickStopSchedule: Button
     private lateinit var btnClearStopSchedule: Button
+    private lateinit var btnImportTxt: Button
+    private lateinit var btnExportTxt: Button
 
     private lateinit var tabViews: Map<Tab, Triple<View, ImageView, TextView>>
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {}
+
+    private val exportTxtLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        probeExecutor.execute {
+            val content = DownloadUtils.formatUrlExportList(DownloadStore.getTasksSorted(), onlyIncomplete = false)
+            val ok = runCatching {
+                contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(content) }
+            }.isSuccess
+            uiHandler.post {
+                val msg = if (ok) "Daftar tautan berhasil diekspor ke berkas .txt" else "Gagal menulis berkas ekspor .txt"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private val importTxtLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        probeExecutor.execute {
+            val rawText = runCatching {
+                contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull().orEmpty()
+            val urls = DownloadUtils.expandBatchUrls(rawText, maxUrls = 100)
+            uiHandler.post {
+                if (urls.isEmpty()) {
+                    Toast.makeText(this, "Tidak ditemukan URL HTTP/HTTPS di dalam berkas tersebut.", Toast.LENGTH_SHORT).show()
+                } else {
+                    val count = DownloadStore.createBatchTasks(
+                        context = this,
+                        urls = urls,
+                        connections = DownloadStore.getSettings().defaultSegments
+                    )
+                    DownloadService.wakeup(this)
+                    selectTab(Tab.DOWNLOADS)
+                    Toast.makeText(this, "$count tautan berhasil diimpor ke antrean.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -149,7 +212,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         setupInteractions()
         selectTab(Tab.DOWNLOADS)
 
-        DownloadService.start(this)
+        // Zero-Idle-Drain: only wake foreground service if runnable tasks exist
+        DownloadService.wakeupIfNeeded(this)
         requestNecessaryPermissions()
         handleIncomingIntent(intent)
         checkSilentOtaBadge()
@@ -170,6 +234,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -181,9 +246,17 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        syncWebViewLifecycle()
         if (DownloadStore.getSettings().clipboardMonitorEnabled) {
             uiHandler.postDelayed({ checkClipboardForNewUrl() }, 350L)
         }
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        syncWebViewLifecycle()
+        super.onPause()
     }
 
     override fun onStop() {
@@ -191,11 +264,13 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         if (serviceBound) {
             unbindService(serviceConnection)
             serviceBound = false
+            downloadService = null
         }
         super.onStop()
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
         probeExecutor.shutdownNow()
         if (browserInitialized) {
             webViewGrabber.destroy()
@@ -208,17 +283,27 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         settings: GlobalDmSettings,
         grabbedMedia: List<GrabbedMediaItem>
     ) {
-        val activeTasks = tasks.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.ASSEMBLING }
+        val activeTasks = tasks.filter {
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.ASSEMBLING ||
+                it.status == DownloadStatus.PROBING
+        }
         val totalSpeed = activeTasks.sumOf { it.speedBytesPerSec }
         tvHeaderSpeedSummary.text = "${activeTasks.size} aktif · ${DownloadUtils.formatSpeed(totalSpeed)}"
 
-        val wifiText = if (settings.wifiOnly) "Hanya Wi-Fi" else "Semua Jaringan"
+        val netMode = when {
+            settings.chargingOnly -> "Hanya Saat Dicas"
+            settings.wifiOnly -> "Hanya Wi-Fi"
+            else -> "Semua Jaringan"
+        }
         val limitText = if (settings.speedLimitKbps > 0) "${settings.speedLimitKbps} KB/s" else "Tanpa Batas"
         tvRuleStatusLine.text =
-            "Segmen: ${settings.defaultSegments} | Maks Antrean: ${settings.maxConcurrentDownloads} | $wifiText | Batas: $limitText"
+            "Segmen: ${settings.defaultSegments} | Antrean: ${settings.maxConcurrentDownloads} | $netMode | Batas: $limitText"
 
         val hasRunningOrQueued = tasks.any {
-            it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.PROBING
+            it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.QUEUED ||
+                it.status == DownloadStatus.PROBING
         }
         btnPauseResumeAll.text = if (hasRunningOrQueued) "Jeda Semua" else "Lanjut Semua"
 
@@ -234,30 +319,28 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             if (selectedCategoryFilter == null) {
                 tvEmptyTitle.text = "Belum ada antrean unduhan"
                 tvEmptySubtitle.text =
-                    "Ketuk + Tambah URL, Bagikan link dari Chrome/Telegram ke aplikasi ini, atau buka tab Browser untuk menangkap video otomatis."
+                    "Ketuk + Tambah URL, Bagikan link dari Chrome/Telegram ke aplikasi ini, atau buka tab Browser untuk menangkap media & link halaman."
             } else {
                 tvEmptyTitle.text = "Belum ada berkas ${selectedCategoryFilter?.label}"
-                tvEmptySubtitle.text = "Unduh file kategori ini melalui + Tambah URL atau Browser tangkap media."
+                tvEmptySubtitle.text = "Unduh berkas kategori ini lewat + Tambah URL atau tab Browser."
             }
         } else {
             emptyDownloadsState.visibility = View.GONE
         }
 
-        // Browser grabber bar
         val mediaCount = grabbedMedia.size
         tvGrabberCount.text = if (mediaCount > 0) {
-            "Terdeteksi $mediaCount media/file siap diunduh"
+            "Terdeteksi $mediaCount media siap unduh"
         } else {
-            "Menunggu media atau link unduhan di halaman..."
+            "Putar media atau ketuk Pindai Link halaman"
         }
         btnOpenGrabbedList.isEnabled = mediaCount > 0
-        btnOpenGrabbedList.text = "Tangkap Media ($mediaCount)"
+        btnOpenGrabbedList.text = "Media ($mediaCount)"
         btnOpenGrabbedList.setBackgroundResource(if (mediaCount > 0) R.drawable.bg_accent_btn else R.drawable.bg_keycap_btn)
         btnOpenGrabbedList.setTextColor(
             ContextCompat.getColor(this, if (mediaCount > 0) R.color.ink_on_accent else R.color.ink_primary)
         )
 
-        // Settings & Category stats panel
         renderSettingsAndCategoryStats(tasks, settings)
     }
 
@@ -280,21 +363,30 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
         etBrowserUrl = findViewById(R.id.etBrowserUrl)
         progressWebLoad = findViewById(R.id.progressWebLoad)
+        bannerRefreshLinkMode = findViewById(R.id.bannerRefreshLinkMode)
+        tvRefreshLinkInfo = findViewById(R.id.tvRefreshLinkInfo)
+        btnCancelRefreshMode = findViewById(R.id.btnCancelRefreshMode)
         bannerWebError = findViewById(R.id.bannerWebError)
         tvWebErrorMsg = findViewById(R.id.tvWebErrorMsg)
         webViewGrabber = findViewById(R.id.webViewGrabber)
         tvGrabberCount = findViewById(R.id.tvGrabberCount)
+        btnScanAllPageLinks = findViewById(R.id.btnScanAllPageLinks)
         btnOpenGrabbedList = findViewById(R.id.btnOpenGrabbedList)
 
         categoryStatsContainer = findViewById(R.id.categoryStatsContainer)
         tvSetSegVal = findViewById(R.id.tvSetSegVal)
         tvSetConcVal = findViewById(R.id.tvSetConcVal)
+        cbDynamicSplit = findViewById(R.id.cbDynamicSplit)
         btnSpeedLimitPicker = findViewById(R.id.btnSpeedLimitPicker)
         cbWifiOnly = findViewById(R.id.cbWifiOnly)
+        cbBatteryGuard = findViewById(R.id.cbBatteryGuard)
+        cbChargingOnly = findViewById(R.id.cbChargingOnly)
         cbClipboardWatch = findViewById(R.id.cbClipboardWatch)
         cbStopQueueDone = findViewById(R.id.cbStopQueueDone)
         btnPickStopSchedule = findViewById(R.id.btnPickStopSchedule)
         btnClearStopSchedule = findViewById(R.id.btnClearStopSchedule)
+        btnImportTxt = findViewById(R.id.btnImportTxt)
+        btnExportTxt = findViewById(R.id.btnExportTxt)
 
         tabViews = mapOf(
             Tab.DOWNLOADS to Triple(findViewById(R.id.tabDownloads), findViewById(R.id.ivTabDownloads), findViewById(R.id.tvTabDownloads)),
@@ -315,16 +407,36 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private fun setupAdapters() {
         taskAdapter = DownloadTaskAdapter(
             onPrimaryAction = { task ->
-                val svc = downloadService ?: return@DownloadTaskAdapter
                 when (task.status) {
-                    DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.PROBING, DownloadStatus.SCHEDULED ->
-                        svc.pauseTask(task.id)
-                    DownloadStatus.PAUSED, DownloadStatus.PAUSED_WAITING_WIFI ->
-                        svc.resumeTask(task.id)
+                    DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.PROBING, DownloadStatus.SCHEDULED -> {
+                        val svc = downloadService
+                        if (svc != null) {
+                            svc.pauseTask(task.id)
+                        } else {
+                            DownloadStore.mutateTask(task.id, saveToDisk = true, forceUi = true) {
+                                copy(status = DownloadStatus.PAUSED, nextRetryAtMs = null, speedBytesPerSec = 0L, activeConnections = 0)
+                            }
+                            DownloadService.syncSystemAlarmsAndWakeJobs(this)
+                        }
+                    }
+                    DownloadStatus.PAUSED,
+                    DownloadStatus.PAUSED_WAITING_WIFI,
+                    DownloadStatus.PAUSED_WAITING_NETWORK,
+                    DownloadStatus.PAUSED_LOW_BATTERY -> {
+                        val svc = downloadService
+                        if (svc != null) {
+                            svc.resumeTask(task.id)
+                        } else {
+                            DownloadStore.mutateTask(task.id, saveToDisk = true, forceUi = true) {
+                                copy(status = DownloadStatus.QUEUED, errorMessage = null, retryCount = 0, nextRetryAtMs = null)
+                            }
+                            DownloadService.wakeup(this)
+                        }
+                    }
                     DownloadStatus.FAILED ->
                         showRefreshExpiredAddressDialog(task)
                     DownloadStatus.COMPLETED ->
-                        openCompletedTask(task)
+                        handlePrimaryCompletedAction(task)
                     DownloadStatus.ASSEMBLING -> {}
                 }
             },
@@ -340,9 +452,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         categoryChipContainer.removeAllViews()
         val entries: List<Pair<String, DownloadCategory?>> = listOf("Semua" to null) +
             DownloadCategory.entries.map { it.label to it }
-        val padH = (14 * resources.displayMetrics.density).toInt()
-        val gap = (8 * resources.displayMetrics.density).toInt()
-        val minH = (48 * resources.displayMetrics.density).toInt()
+        val padH = dp(14)
+        val gap = dp(8)
+        val minH = dp(48)
 
         for ((label, category) in entries) {
             val active = (selectedCategoryFilter == category)
@@ -386,14 +498,34 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         btnAddBatch.setOnClickListener { showBatchDownloadDialog() }
 
         btnPauseResumeAll.setOnClickListener {
-            val svc = downloadService ?: return@setOnClickListener
             val anyActive = DownloadStore.getTasksSorted().any {
                 it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.PROBING
             }
+            val svc = downloadService
             if (anyActive) {
-                svc.pauseAllDownloads()
+                if (svc != null) {
+                    svc.pauseAllDownloads()
+                } else {
+                    DownloadService.wakeup(this, DownloadService.ACTION_PAUSE_ALL)
+                }
             } else {
-                svc.resumeAllDownloads()
+                if (svc != null) {
+                    svc.resumeAllDownloads()
+                } else {
+                    for (t in DownloadStore.getTasksSorted()) {
+                        if (t.status == DownloadStatus.PAUSED ||
+                            t.status == DownloadStatus.PAUSED_WAITING_WIFI ||
+                            t.status == DownloadStatus.PAUSED_WAITING_NETWORK ||
+                            t.status == DownloadStatus.PAUSED_LOW_BATTERY
+                        ) {
+                            DownloadStore.mutateTask(t.id, saveToDisk = false, forceUi = false) {
+                                copy(status = DownloadStatus.QUEUED, errorMessage = null, retryCount = 0, nextRetryAtMs = null)
+                            }
+                        }
+                    }
+                    DownloadStore.flushToDiskNow()
+                    DownloadService.wakeup(this)
+                }
             }
         }
 
@@ -409,15 +541,18 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             bannerWebError.visibility = View.GONE
             if (browserInitialized) webViewGrabber.reload()
         }
+        btnCancelRefreshMode.setOnClickListener {
+            exitRefreshLinkMode()
+        }
         etBrowserUrl.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH) {
                 navigateBrowserFromInput()
                 true
             } else false
         }
+        btnScanAllPageLinks.setOnClickListener { scanAllLinksAndShowModal() }
         btnOpenGrabbedList.setOnClickListener { showGrabbedMediaModal() }
 
-        // Settings steppers & checkboxes
         findViewById<View>(R.id.btnSetSegMinus).setOnClickListener {
             DownloadStore.updateSettings { copy(defaultSegments = (defaultSegments - 1).coerceIn(1, 16)) }
         }
@@ -432,12 +567,26 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             DownloadStore.updateSettings { copy(maxConcurrentDownloads = (maxConcurrentDownloads + 1).coerceIn(1, 5)) }
             downloadService?.applySettingsChanged()
         }
+        cbDynamicSplit.setOnClickListener {
+            val checked = cbDynamicSplit.isChecked
+            DownloadStore.updateSettings { copy(dynamicSegmentSplit = checked) }
+        }
         btnSpeedLimitPicker.setOnClickListener { showSpeedLimitDialog() }
 
         cbWifiOnly.setOnClickListener {
             val checked = cbWifiOnly.isChecked
             DownloadStore.updateSettings { copy(wifiOnly = checked) }
-            downloadService?.applySettingsChanged()
+            notifyServiceSettingsChanged()
+        }
+        cbBatteryGuard.setOnClickListener {
+            val checked = cbBatteryGuard.isChecked
+            DownloadStore.updateSettings { copy(batteryGuardEnabled = checked) }
+            notifyServiceSettingsChanged()
+        }
+        cbChargingOnly.setOnClickListener {
+            val checked = cbChargingOnly.isChecked
+            DownloadStore.updateSettings { copy(chargingOnly = checked) }
+            notifyServiceSettingsChanged()
         }
         cbClipboardWatch.setOnClickListener {
             val checked = cbClipboardWatch.isChecked
@@ -454,16 +603,28 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             val initM = if (curMin >= 0) curMin % 60 else cal.get(Calendar.MINUTE)
             TimePickerDialog(this, { _, hourOfDay, minute ->
                 DownloadStore.updateSettings { copy(scheduledStopMinutesOfDay = hourOfDay * 60 + minute) }
-                Toast.makeText(this, "Jadwal hentikan otomatis disetel ke %02d:%02d".format(hourOfDay, minute), Toast.LENGTH_SHORT).show()
+                DownloadService.syncSystemAlarmsAndWakeJobs(this)
+                Toast.makeText(this, "Jadwal berhenti otomatis disetel ke %02d:%02d".format(hourOfDay, minute), Toast.LENGTH_SHORT).show()
             }, initH, initM, true).show()
         }
         btnClearStopSchedule.setOnClickListener {
             DownloadStore.updateSettings { copy(scheduledStopMinutesOfDay = -1) }
+            DownloadService.syncSystemAlarmsAndWakeJobs(this)
+        }
+        btnImportTxt.setOnClickListener {
+            importTxtLauncher.launch(arrayOf("text/*", "application/octet-stream"))
+        }
+        btnExportTxt.setOnClickListener {
+            if (DownloadStore.getTasksSorted().isEmpty()) {
+                Toast.makeText(this, "Daftar antrean masih kosong.", Toast.LENGTH_SHORT).show()
+            } else {
+                exportTxtLauncher.launch("sanepo_daftar_url.txt")
+            }
         }
         findViewById<View>(R.id.btnClearCompletedList).setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("Bersihkan Riwayat Selesai")
-                .setMessage("Hapus semua item berstatus Selesai dari daftar? File yang sudah tersimpan di folder Download/SanepoDM tetap aman.")
+                .setMessage("Hapus semua item berstatus Selesai dari daftar? Berkas di folder Download/SanepoDM tetap aman.")
                 .setPositiveButton("Bersihkan") { _, _ -> DownloadStore.clearCompleted() }
                 .setNegativeButton("Batal", null)
                 .show()
@@ -471,6 +632,15 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
         for ((tab, triple) in tabViews) {
             triple.first.setOnClickListener { selectTab(tab) }
+        }
+    }
+
+    private fun notifyServiceSettingsChanged() {
+        val svc = downloadService
+        if (svc != null) {
+            svc.applySettingsChanged()
+        } else {
+            DownloadService.wakeupIfNeeded(this)
         }
     }
 
@@ -483,6 +653,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         if (tab == Tab.BROWSER && !browserInitialized) {
             initWebViewGrabber()
         }
+        syncWebViewLifecycle()
 
         for ((t, triple) in tabViews) {
             val active = (t == tab)
@@ -493,15 +664,30 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         }
     }
 
+    /** Freezes WebView timers and JS execution whenever Browser tab is hidden or app is backgrounded. */
+    private fun syncWebViewLifecycle() {
+        if (!browserInitialized) return
+        if (activityResumed && currentTab == Tab.BROWSER) {
+            webViewGrabber.onResume()
+            webViewGrabber.resumeTimers()
+        } else {
+            webViewGrabber.onPause()
+            webViewGrabber.pauseTimers()
+        }
+    }
+
     private fun renderSettingsAndCategoryStats(tasks: List<DownloadTask>, settings: GlobalDmSettings) {
         tvSetSegVal.text = settings.defaultSegments.toString()
         tvSetConcVal.text = settings.maxConcurrentDownloads.toString()
+        cbDynamicSplit.isChecked = settings.dynamicSegmentSplit
         btnSpeedLimitPicker.text = if (settings.speedLimitKbps <= 0) {
             "Batas Kecepatan: Tanpa Batas"
         } else {
             "Batas Kecepatan: ${settings.speedLimitKbps} KB/s"
         }
         cbWifiOnly.isChecked = settings.wifiOnly
+        cbBatteryGuard.isChecked = settings.batteryGuardEnabled
+        cbChargingOnly.isChecked = settings.chargingOnly
         cbClipboardWatch.isChecked = settings.clipboardMonitorEnabled
         cbStopQueueDone.isChecked = settings.stopWhenQueueDone
 
@@ -524,7 +710,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         lastCategoryStatsSig = statsSig
 
         categoryStatsContainer.removeAllViews()
-        val gap = (6 * resources.displayMetrics.density).toInt()
+        val gap = dp(6)
         for (cat in DownloadCategory.entries) {
             val catTasks = tasks.filter { it.category == cat }
             val completedBytes = catTasks.filter { it.status == DownloadStatus.COMPLETED }.sumOf { maxOf(0L, it.totalBytes) }
@@ -533,10 +719,10 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 textSize = 12f
                 isAllCaps = false
                 textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-                minHeight = (48 * resources.displayMetrics.density).toInt()
+                minHeight = dp(48)
                 setBackgroundResource(R.drawable.bg_keycap_btn)
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_primary))
-                val pad = (12 * resources.displayMetrics.density).toInt()
+                val pad = dp(12)
                 setPadding(pad, 0, pad, 0)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -599,6 +785,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                         set(Calendar.HOUR_OF_DAY, hour)
                         set(Calendar.MINUTE, minute)
                         set(Calendar.SECOND, 0)
+                        set(Calendar.MILLISECOND, 0)
                         if (timeInMillis <= System.currentTimeMillis()) {
                             add(Calendar.DAY_OF_YEAR, 1)
                         }
@@ -673,6 +860,28 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             .create()
 
         dialog.setOnShowListener {
+            val commitEnqueue: (String, String, UrlProbeResult?, Boolean) -> Unit = { finalUrl, chosenName, probe, startNow ->
+                val isHls = probe?.isHlsStream ?: DownloadUtils.isHlsUrlOrMime(finalUrl, null)
+                DownloadStore.createNewTask(
+                    context = this,
+                    url = finalUrl,
+                    fileName = chosenName,
+                    totalBytes = probe?.totalBytes ?: -1L,
+                    mimeType = probe?.mimeType ?: "application/octet-stream",
+                    supportsResume = probe?.supportsResume ?: false,
+                    isHlsStream = isHls,
+                    connections = chosenSegments,
+                    referer = referer,
+                    cookieHeader = cookieHeader,
+                    userAgent = userAgent,
+                    scheduledAtMs = if (startNow) scheduledStartMs else null,
+                    startImmediately = startNow
+                )
+                DownloadService.wakeupIfNeeded(this)
+                selectTab(Tab.DOWNLOADS)
+                dialog.dismiss()
+            }
+
             val dispatchAdd: (startImmediately: Boolean) -> Unit = { startNow ->
                 var finalUrl = etUrl.text?.toString()?.trim().orEmpty()
                 if (!DownloadUtils.isHttpUrl(finalUrl)) {
@@ -687,23 +896,30 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     }
                     val chosenName = etFileName.text?.toString()?.trim().orEmpty()
                         .ifBlank { probe?.fileName ?: DownloadUtils.resolveFileName(finalUrl, null, null) }
-                    val isHls = probe?.isHlsStream ?: DownloadUtils.isHlsUrlOrMime(finalUrl, null)
-                    downloadService?.enqueueNewTask(
-                        url = finalUrl,
-                        fileName = chosenName,
-                        totalBytes = probe?.totalBytes ?: -1L,
-                        mimeType = probe?.mimeType ?: "application/octet-stream",
-                        supportsResume = probe?.supportsResume ?: false,
-                        isHlsStream = isHls,
-                        connections = chosenSegments,
-                        referer = referer,
-                        cookieHeader = cookieHeader,
-                        userAgent = userAgent,
-                        scheduledAtMs = if (startNow) scheduledStartMs else null,
-                        startImmediately = startNow
-                    )
-                    selectTab(Tab.DOWNLOADS)
-                    dialog.dismiss()
+
+                    val duplicate = DownloadStore.findExistingTaskByUrl(finalUrl)
+                    if (duplicate != null) {
+                        AlertDialog.Builder(this)
+                            .setTitle("Tautan Sudah Ada di Daftar")
+                            .setMessage("Berkas '${duplicate.fileName}' (${duplicate.status.label}) dengan URL yang sama sudah tercatat.")
+                            .setPositiveButton("Lanjutkan Tugas Lama") { _, _ ->
+                                if (duplicate.status != DownloadStatus.COMPLETED && duplicate.status != DownloadStatus.DOWNLOADING) {
+                                    DownloadStore.mutateTask(duplicate.id, saveToDisk = true, forceUi = true) {
+                                        copy(status = DownloadStatus.QUEUED, errorMessage = null, retryCount = 0, nextRetryAtMs = null)
+                                    }
+                                    DownloadService.wakeup(this)
+                                }
+                                selectTab(Tab.DOWNLOADS)
+                                dialog.dismiss()
+                            }
+                            .setNeutralButton("Unduh Salinan Baru") { _, _ ->
+                                commitEnqueue(finalUrl, chosenName, probe, startNow)
+                            }
+                            .setNegativeButton("Batal", null)
+                            .show()
+                    } else {
+                        commitEnqueue(finalUrl, chosenName, probe, startNow)
+                    }
                 }
             }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { dispatchAdd(true) }
@@ -713,52 +929,137 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     }
 
     private fun showBatchDownloadDialog() {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = dp(18)
+            setPadding(p, dp(12), p, dp(8))
+        }
         val input = EditText(this).apply {
             hint = "Tempel beberapa URL (1 per baris) atau pola [01..10]\nContoh: https://host/arsip-[01..05].zip"
             minLines = 5
             maxLines = 8
             textSize = 13f
-            setPadding(32, 24, 32, 24)
+            minHeight = dp(48)
+            setBackgroundResource(R.drawable.bg_input_well)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_primary))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_secondary))
+            val pad = dp(12)
+            setPadding(pad, pad, pad, pad)
         }
-        AlertDialog.Builder(this)
+        wrapper.addView(input)
+
+        var batchDialog: AlertDialog? = null
+        batchDialog = AlertDialog.Builder(this)
             .setTitle("Tambah Unduhan Batch (Banyak URL)")
-            .setView(input)
+            .setView(wrapper)
             .setPositiveButton("Tambahkan Semua") { _, _ ->
-                val urls = DownloadUtils.expandBatchUrls(input.text?.toString().orEmpty(), maxUrls = 50)
+                val urls = DownloadUtils.expandBatchUrls(input.text?.toString().orEmpty(), maxUrls = 100)
                 if (urls.isEmpty()) {
                     Toast.makeText(this, "Tidak ditemukan URL HTTP/HTTPS yang valid.", Toast.LENGTH_SHORT).show()
                 } else {
-                    downloadService?.enqueueBatchUrls(urls, DownloadStore.getSettings().defaultSegments)
-                    Toast.makeText(this, "${urls.size} tautan ditambahkan ke antrean.", Toast.LENGTH_SHORT).show()
+                    val count = DownloadStore.createBatchTasks(
+                        context = this,
+                        urls = urls,
+                        connections = DownloadStore.getSettings().defaultSegments
+                    )
+                    DownloadService.wakeup(this)
+                    Toast.makeText(this, "$count tautan ditambahkan dengan dukungan multi-segmen.", Toast.LENGTH_SHORT).show()
                     selectTab(Tab.DOWNLOADS)
                 }
             }
+            .setNeutralButton("Impor File .txt") { _, _ ->
+                batchDialog?.dismiss()
+                importTxtLauncher.launch(arrayOf("text/*", "application/octet-stream"))
+            }
             .setNegativeButton("Batal", null)
-            .show()
+            .create()
+        batchDialog.show()
     }
 
     private fun showRefreshExpiredAddressDialog(task: DownloadTask) {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = dp(18)
+            setPadding(p, dp(8), p, dp(8))
+        }
         val input = EditText(this).apply {
             setText(task.url)
             hint = "Tempel URL unduhan baru yang masih aktif..."
             minLines = 3
+            maxLines = 5
             textSize = 13f
-            setPadding(32, 24, 32, 24)
+            minHeight = dp(48)
+            setBackgroundResource(R.drawable.bg_input_well)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_primary))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_secondary))
+            val pad = dp(12)
+            setPadding(pad, pad, pad, pad)
         }
+        wrapper.addView(input)
+
+        val sourcePageUrl = task.referer?.takeIf { DownloadUtils.isHttpUrl(it) } ?: task.url
         AlertDialog.Builder(this)
             .setTitle("Perbarui Alamat Unduhan (${task.fileName})")
-            .setMessage("Progres ${task.overallPercent()}% (${DownloadUtils.formatBytes(task.downloadedBytes)}) akan dilanjutkan tanpa mengulang dari awal.")
-            .setView(input)
+            .setMessage(
+                "Progres ${task.overallPercent()}% (${DownloadUtils.formatBytes(task.downloadedBytes)}) akan dilanjutkan tanpa mengulang dari 0%. " +
+                    "Anda dapat menempel URL baru atau membuka ulang halaman sumber agar link baru tertangkap otomatis."
+            )
+            .setView(wrapper)
             .setPositiveButton("Simpan & Lanjutkan") { _, _ ->
                 val newUrl = input.text?.toString()?.trim().orEmpty()
                 if (!DownloadUtils.isHttpUrl(newUrl)) {
                     Toast.makeText(this, "URL baru tidak valid.", Toast.LENGTH_SHORT).show()
                 } else {
-                    downloadService?.refreshDownloadAddress(task.id, newUrl)
+                    refreshTaskAddressSafely(task.id, newUrl, task.referer, task.cookieHeader, task.userAgent)
                 }
+            }
+            .setNeutralButton("Segarkan dari Halaman Sumber") { _, _ ->
+                enterRefreshLinkMode(task, sourcePageUrl)
             }
             .setNegativeButton("Batal", null)
             .show()
+    }
+
+    private fun enterRefreshLinkMode(task: DownloadTask, sourceUrl: String) {
+        pendingRefreshTaskId = task.id
+        bannerRefreshLinkMode.visibility = View.VISIBLE
+        tvRefreshLinkInfo.text =
+            "Mode Segarkan Link (${task.fileName} · ${task.overallPercent()}%): klik tombol unduh di halaman ini untuk menyambung otomatis."
+        selectTab(Tab.BROWSER)
+        etBrowserUrl.setText(sourceUrl)
+        webViewGrabber.loadUrl(sourceUrl)
+    }
+
+    private fun exitRefreshLinkMode() {
+        pendingRefreshTaskId = null
+        bannerRefreshLinkMode.visibility = View.GONE
+    }
+
+    private fun refreshTaskAddressSafely(
+        taskId: String,
+        newUrl: String,
+        referer: String?,
+        cookieHeader: String?,
+        userAgent: String?
+    ) {
+        val svc = downloadService
+        if (svc != null) {
+            svc.refreshDownloadAddress(taskId, newUrl, referer, cookieHeader, userAgent)
+        } else {
+            DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                copy(
+                    url = newUrl.trim(),
+                    referer = referer?.ifBlank { null } ?: this.referer,
+                    cookieHeader = cookieHeader?.ifBlank { null } ?: this.cookieHeader,
+                    userAgent = userAgent?.ifBlank { null } ?: this.userAgent,
+                    errorMessage = null,
+                    retryCount = 0,
+                    nextRetryAtMs = null,
+                    status = DownloadStatus.QUEUED
+                )
+            }
+            DownloadService.wakeup(this)
+        }
     }
 
     private fun showTaskDetailDialog(task: DownloadTask) {
@@ -767,8 +1068,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         view.findViewById<TextView>(R.id.tvDetailSummary).text = buildString {
             appendLine("Status: ${task.status.label} (${task.overallPercent()}%)")
             appendLine("Ukuran: ${DownloadUtils.formatBytes(task.downloadedBytes)} / ${DownloadUtils.formatBytes(task.totalBytes)}")
-            appendLine("Resume Server: ${if (task.supportsResume) "Ya (HTTP Range)" else "Tidak / Stream"}")
+            appendLine("Resume Server: ${if (task.supportsResume) "Ya (HTTP 206 Range)" else "Tidak / Stream"}")
             appendLine("URL: ${task.url}")
+            task.referer?.let { appendLine("Sumber: $it") }
             task.outputUriOrPath?.let { appendLine("Lokasi: $it") }
             task.sha256Hex?.let { append("SHA-256: $it") }
         }
@@ -776,7 +1078,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         tvSegs.text = if (task.segments.isEmpty()) {
             "Menunggu pembagian segmen..."
         } else if (task.isHlsStream) {
-            "Aliran video HLS (.m3u8) diunduh berurutan per potongan."
+            "Aliran video HLS (.m3u8) didekripsi & digabung berurutan."
         } else {
             task.segments.joinToString("\n") { seg ->
                 val len = seg.lengthBytes()
@@ -799,10 +1101,10 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     if (pasted.isEmpty()) {
                         tvShaResult.text = ""
                     } else if (pasted == task.sha256Hex.lowercase(Locale.ROOT)) {
-                        tvShaResult.text = "Cocok 100% dengan SHA-256 file hasil unduhan."
+                        tvShaResult.text = "Cocok 100% dengan SHA-256 berkas hasil unduhan."
                         tvShaResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_live))
                     } else if (pasted.length >= 64) {
-                        tvShaResult.text = "TIDAK COCOK! File mungkin berbeda atau rusak."
+                        tvShaResult.text = "TIDAK COCOK! Berkas mungkin berbeda atau rusak."
                         tvShaResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_err))
                     } else {
                         tvShaResult.text = "Masukkan 64 karakter hex SHA-256..."
@@ -812,35 +1114,137 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             })
         }
 
+        val isZipCompleted = task.status == DownloadStatus.COMPLETED &&
+            task.fileName.lowercase(Locale.ROOT).endsWith(".zip")
+
         val builder = AlertDialog.Builder(this)
             .setView(view)
             .setNegativeButton("Tutup", null)
             .setNeutralButton("Hapus Tugas") { _, _ ->
-                downloadService?.deleteTask(task.id, deleteOutputFile = false)
+                val svc = downloadService
+                if (svc != null) {
+                    svc.deleteTask(task.id, deleteOutputFile = false)
+                } else {
+                    DownloadStore.removeTask(task.id, deletePartAndFile = false)
+                }
             }
-        if (task.status == DownloadStatus.PAUSED || task.status == DownloadStatus.FAILED) {
+        if (task.status == DownloadStatus.PAUSED ||
+            task.status == DownloadStatus.FAILED ||
+            task.status == DownloadStatus.PAUSED_WAITING_NETWORK
+        ) {
             builder.setPositiveButton("Perbarui Link") { _, _ ->
                 showRefreshExpiredAddressDialog(task)
             }
+        } else if (isZipCompleted) {
+            builder.setPositiveButton("Isi / Ekstrak ZIP") { _, _ ->
+                showZipPreviewAndExtractDialog(task)
+            }
         } else if (task.status == DownloadStatus.COMPLETED) {
-            builder.setPositiveButton("Buka File") { _, _ ->
-                openCompletedTask(task)
+            builder.setPositiveButton("Buka Berkas") { _, _ ->
+                handlePrimaryCompletedAction(task)
             }
         }
         builder.show()
     }
 
-    private fun openCompletedTask(task: DownloadTask) {
+    private fun handlePrimaryCompletedAction(task: DownloadTask) {
+        val ext = task.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext == "zip") {
+            showZipPreviewAndExtractDialog(task)
+            return
+        }
+        if (ext == "apk" && !AppUpdateManager.canRequestPackageInstalls(this)) {
+            Toast.makeText(
+                this,
+                "Aktifkan izin pasang aplikasi tidak dikenal terlebih dahulu, lalu ketuk Pasang APK kembali.",
+                Toast.LENGTH_LONG
+            ).show()
+            AppUpdateManager.buildInstallUnknownSourcesIntent(this)?.let { startActivity(it) }
+            return
+        }
+        openCompletedTaskExternally(task)
+    }
+
+    private fun openCompletedTaskExternally(task: DownloadTask) {
         val target = task.outputUriOrPath ?: return
-        val intent = StorageExportHelper.buildOpenFileIntent(this, target, task.mimeType)
+        val intent = StorageExportHelper.buildOpenFileIntent(this, target, task.mimeType, task.fileName)
         if (intent != null) {
             try {
                 startActivity(intent)
             } catch (_: Throwable) {
-                Toast.makeText(this, "Tidak ada aplikasi pembuka untuk tipe file ini.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Tidak ditemukan aplikasi pembuka untuk tipe berkas ini.", Toast.LENGTH_SHORT).show()
             }
         } else {
             Toast.makeText(this, "Berkas tersimpan di Download/SanepoDM/${task.category.subFolder}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showZipPreviewAndExtractDialog(task: DownloadTask) {
+        val target = task.outputUriOrPath ?: return
+        Toast.makeText(this, "Membaca daftar isi arsip ZIP...", Toast.LENGTH_SHORT).show()
+        probeExecutor.execute {
+            val outcome = runCatching { ZipArchiveHelper.inspectZip(this, target, maxSample = 100) }
+            uiHandler.post {
+                outcome.onSuccess { info ->
+                    val scroll = ScrollView(this).apply {
+                        val p = dp(18)
+                        setPadding(p, dp(10), p, dp(10))
+                    }
+                    val tvContent = TextView(this).apply {
+                        typeface = android.graphics.Typeface.MONOSPACE
+                        textSize = 11.5f
+                        setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_primary))
+                        text = buildString {
+                            appendLine("Total berkas: ${info.totalEntries}")
+                            if (info.totalUncompressedBytes > 0L) {
+                                appendLine("Ukuran terbuka: ${DownloadUtils.formatBytes(info.totalUncompressedBytes)}")
+                            }
+                            appendLine("")
+                            for (line in info.sampleEntries) {
+                                appendLine("• $line")
+                            }
+                            if (info.totalEntries > info.sampleEntries.size) {
+                                appendLine("... dan ${info.totalEntries - info.sampleEntries.size} berkas lainnya")
+                            }
+                        }
+                    }
+                    scroll.addView(tvContent)
+
+                    AlertDialog.Builder(this)
+                        .setTitle("Isi Arsip: ${task.fileName}")
+                        .setView(scroll)
+                        .setPositiveButton("Ekstrak ke SanepoDM") { _, _ ->
+                            Toast.makeText(this, "Mengekstrak ${task.fileName}...", Toast.LENGTH_SHORT).show()
+                            probeExecutor.execute {
+                                val extRes = runCatching {
+                                    ZipArchiveHelper.extractZipToDownloads(this, target, task.fileName)
+                                }
+                                uiHandler.post {
+                                    extRes.onSuccess { (count, destFolder) ->
+                                        Toast.makeText(
+                                            this,
+                                            "Berhasil mengekstrak $count berkas ke $destFolder",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(
+                                            this,
+                                            "Gagal mengekstrak ZIP: ${err.message ?: err.javaClass.simpleName}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            }
+                        }
+                        .setNeutralButton("Buka Aplikasi Lain") { _, _ ->
+                            openCompletedTaskExternally(task)
+                        }
+                        .setNegativeButton("Tutup", null)
+                        .show()
+                }.onFailure {
+                    openCompletedTaskExternally(task)
+                }
+            }
         }
     }
 
@@ -850,9 +1254,10 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             "250 KB/s (Hemat Bandwidth)",
             "500 KB/s",
             "1 MB/s (1024 KB/s)",
-            "2 MB/s (2048 KB/s)"
+            "2 MB/s (2048 KB/s)",
+            "5 MB/s (5120 KB/s)"
         )
-        val values = intArrayOf(0, 250, 500, 1024, 2048)
+        val values = intArrayOf(0, 250, 500, 1024, 2048, 5120)
         AlertDialog.Builder(this)
             .setTitle("Pilih Batas Kecepatan Unduhan")
             .setItems(options) { _, which ->
@@ -865,13 +1270,14 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     @SuppressLint("SetJavaScriptEnabled")
     private fun initWebViewGrabber() {
         browserInitialized = true
+        browserUserAgent = HttpConnectionHelper.DEFAULT_USER_AGENT
         webViewGrabber.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
             useWideViewPort = true
             loadWithOverviewMode = true
-            userAgentString = HttpConnectionHelper.DEFAULT_USER_AGENT
+            userAgentString = browserUserAgent
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webViewGrabber, true)
@@ -912,13 +1318,31 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?) =
                 super.shouldInterceptRequest(view, request).also {
                     val reqUrl = request?.url?.toString() ?: return@also
-                    maybeCaptureInterceptedUrl(reqUrl, request.requestHeaders?.get("Referer"), webViewGrabber.settings.userAgentString)
+                    maybeCaptureInterceptedUrl(reqUrl, request.requestHeaders?.get("Referer"), browserUserAgent)
                 }
         }
 
         webViewGrabber.setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
             if (!DownloadUtils.isHttpUrl(url)) return@setDownloadListener
             val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+            val refererNow = webViewGrabber.url
+            val effectiveUa = userAgent.ifBlank { browserUserAgent }
+
+            // Auto-complete link refresh if user is in Refresh Expired Link mode!
+            val targetRefreshId = pendingRefreshTaskId
+            if (targetRefreshId != null) {
+                val targetTask = DownloadStore.getTaskById(targetRefreshId)
+                exitRefreshLinkMode()
+                refreshTaskAddressSafely(targetRefreshId, url, refererNow, cookies, effectiveUa)
+                selectTab(Tab.DOWNLOADS)
+                Toast.makeText(
+                    this,
+                    "Link baru untuk ${targetTask?.fileName ?: "berkas"} berhasil disambungkan!",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@setDownloadListener
+            }
+
             val guessedName = DownloadUtils.resolveFileName(url, contentDisposition, mimetype, DownloadUtils.isHlsUrlOrMime(url, mimetype))
             val item = GrabbedMediaItem(
                 url = url,
@@ -927,9 +1351,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 contentLength = contentLength,
                 category = DownloadUtils.classifyCategory(guessedName, mimetype),
                 isHls = DownloadUtils.isHlsUrlOrMime(url, mimetype),
-                referer = webViewGrabber.url,
+                referer = refererNow,
                 cookieHeader = cookies,
-                userAgent = userAgent
+                userAgent = effectiveUa
             )
             DownloadStore.addGrabbedMedia(item)
             uiHandler.post {
@@ -938,7 +1362,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     initialFileName = guessedName,
                     referer = item.referer,
                     cookieHeader = cookies,
-                    userAgent = userAgent
+                    userAgent = effectiveUa
                 )
             }
         }
@@ -963,9 +1387,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private fun maybeCaptureInterceptedUrl(rawUrl: String, referer: String?, userAgent: String?) {
         if (!DownloadUtils.isHttpUrl(rawUrl)) return
         val cleanPath = rawUrl.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
-        val mediaExts = arrayOf(".mp4", ".mkv", ".webm", ".m3u8", ".mp3", ".m4a", ".flac", ".apk", ".zip", ".rar", ".7z", ".pdf")
-        if (mediaExts.none { cleanPath.endsWith(it) }) return
-        if (cleanPath.endsWith(".ts")) return // Avoid listing individual HLS chunks
+        if (cleanPath.endsWith(".ts")) return
+        if (!DownloadUtils.isDownloadableDocumentOrMediaUrl(rawUrl)) return
 
         val isHls = DownloadUtils.isHlsUrlOrMime(rawUrl, null)
         val fileName = DownloadUtils.resolveFileName(rawUrl, null, null, isHls)
@@ -975,7 +1398,10 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             GrabbedMediaItem(
                 url = rawUrl,
                 fileName = fileName,
-                mimeType = if (isHls) "application/vnd.apple.mpegurl" else "application/octet-stream",
+                mimeType = StorageExportHelper.resolveEffectiveMimeType(
+                    fileName,
+                    if (isHls) "application/vnd.apple.mpegurl" else "application/octet-stream"
+                ),
                 contentLength = -1L,
                 category = category,
                 isHls = isHls,
@@ -995,13 +1421,12 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 var u=els[i].src||els[i].href;
                 if(u && u.indexOf('http')===0) out.push(u);
               }
-              return out.slice(0,20).join('\n');
+              return JSON.stringify(out.slice(0,30));
             })();
         """.trimIndent()
-        webViewGrabber.evaluateJavascript(js) { raw ->
-            val cleaned = raw?.trim('"')?.replace("\\n", "\n") ?: return@evaluateJavascript
-            for (line in cleaned.split('\n')) {
-                val u = line.trim()
+        webViewGrabber.evaluateJavascript(js) { rawJson ->
+            val urls = decodeJsStringArray(rawJson)
+            for (u in urls) {
                 if (DownloadUtils.isHttpUrl(u)) {
                     val isHls = DownloadUtils.isHlsUrlOrMime(u, null)
                     val fileName = DownloadUtils.resolveFileName(u, null, null, isHls)
@@ -1009,16 +1434,248 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                         GrabbedMediaItem(
                             url = u,
                             fileName = fileName,
-                            mimeType = if (isHls) "application/vnd.apple.mpegurl" else "application/octet-stream",
+                            mimeType = StorageExportHelper.resolveEffectiveMimeType(
+                                fileName,
+                                if (isHls) "application/vnd.apple.mpegurl" else "application/octet-stream"
+                            ),
                             category = DownloadUtils.classifyCategory(fileName, null),
                             isHls = isHls,
                             referer = pageUrl,
                             cookieHeader = runCatching { CookieManager.getInstance().getCookie(u) }.getOrNull(),
-                            userAgent = webViewGrabber.settings.userAgentString
+                            userAgent = browserUserAgent
                         )
                     )
                 }
             }
+        }
+    }
+
+    /** IDM "Grab All Links on Page" scanner with extension/category filtering and multi-select batch enqueue. */
+    private fun scanAllLinksAndShowModal() {
+        if (!browserInitialized) {
+            Toast.makeText(this, "Buka halaman web terlebih dahulu.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val currentPageUrl = webViewGrabber.url ?: etBrowserUrl.text?.toString().orEmpty()
+        val js = """
+            (function(){
+              var seen={};
+              var out=[];
+              var nodes=document.querySelectorAll('a[href],video[src],source[src],audio[src],embed[src]');
+              for(var i=0;i<nodes.length;i++){
+                var u=nodes[i].href||nodes[i].src||'';
+                if(u.indexOf('http://')===0 || u.indexOf('https://')===0){
+                  var clean=u.split('#')[0];
+                  if(!seen[clean]){
+                    seen[clean]=true;
+                    out.push(clean);
+                  }
+                }
+                if(out.length>=150) break;
+              }
+              return JSON.stringify(out);
+            })();
+        """.trimIndent()
+
+        webViewGrabber.evaluateJavascript(js) { rawJson ->
+            val extractedUrls = decodeJsStringArray(rawJson)
+            val combined = linkedSetOf<String>()
+            for (g in DownloadStore.getGrabbedMedia()) combined.add(g.url)
+            combined.addAll(extractedUrls)
+
+            val allItems = combined.map { u ->
+                val isHls = DownloadUtils.isHlsUrlOrMime(u, null)
+                val name = DownloadUtils.resolveFileName(u, null, null, isHls)
+                val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT).take(6)
+                val cat = DownloadUtils.classifyCategory(name, null)
+                val autoCheck = DownloadUtils.isDownloadableDocumentOrMediaUrl(u)
+                PageLinkItem(
+                    url = u,
+                    fileName = name,
+                    extension = ext,
+                    category = cat,
+                    selected = autoCheck
+                )
+            }
+
+            if (allItems.isEmpty()) {
+                Toast.makeText(this, "Belum ditemukan tautan HTTP/HTTPS pada halaman ini.", Toast.LENGTH_SHORT).show()
+                return@evaluateJavascript
+            }
+
+            showScannedLinksDialog(allItems, currentPageUrl)
+        }
+    }
+
+    private fun showScannedLinksDialog(allItems: List<PageLinkItem>, refererUrl: String) {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = dp(12)
+            setPadding(p, dp(8), p, dp(4))
+        }
+
+        // Filter chips strip
+        val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chipScroll.addView(chipRow)
+        root.addView(chipScroll)
+
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val btnSelectAll = Button(this).apply {
+            text = "Pilih Semua"
+            textSize = 11.5f
+            isAllCaps = false
+            minHeight = dp(48)
+            setBackgroundResource(R.drawable.bg_keycap_btn)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_primary))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+        }
+        val btnClearAll = Button(this).apply {
+            text = "Kosongkan Pilihan"
+            textSize = 11.5f
+            isAllCaps = false
+            minHeight = dp(48)
+            setBackgroundResource(R.drawable.bg_keycap_btn)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_primary))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        toggleRow.addView(btnSelectAll)
+        toggleRow.addView(btnClearAll)
+        root.addView(toggleRow)
+
+        val rv = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.45f).toInt()
+            )
+        }
+        root.addView(rv)
+
+        var filterMode = if (allItems.any { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url) }) "FILES" else "ALL"
+        var visibleList: List<PageLinkItem> = emptyList()
+        var dialogRef: AlertDialog? = null
+
+        val updatePositiveButtonText = {
+            val selectedCount = allItems.count { it.selected }
+            dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.text = "Unduh Terpilih ($selectedCount)"
+        }
+
+        val linkAdapter = PageLinkAdapter { updatePositiveButtonText() }
+        rv.adapter = linkAdapter
+
+        val rebuildFilter = {
+            visibleList = when (filterMode) {
+                "FILES" -> allItems.filter { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url) }
+                "ALL" -> allItems
+                else -> allItems.filter { it.category.name == filterMode }
+            }
+            linkAdapter.submitVisible(visibleList)
+            chipRow.removeAllViews()
+            val filterDefs = listOf(
+                "Berkas & Media" to "FILES",
+                "Semua (${allItems.size})" to "ALL",
+                "Video" to DownloadCategory.VIDEO.name,
+                "Musik" to DownloadCategory.MUSIC.name,
+                "Dokumen" to DownloadCategory.DOCUMENT.name,
+                "Arsip" to DownloadCategory.ARCHIVE.name,
+                "APK" to DownloadCategory.PROGRAM.name
+            )
+            for ((lbl, code) in filterDefs) {
+                val active = (filterMode == code)
+                val b = Button(this).apply {
+                    text = lbl
+                    textSize = 11f
+                    isAllCaps = false
+                    minHeight = dp(48)
+                    setPadding(dp(12), 0, dp(12), 0)
+                    setBackgroundResource(if (active) R.drawable.bg_accent_btn else R.drawable.bg_keycap_btn)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, if (active) R.color.ink_on_accent else R.color.ink_primary))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                    setOnClickListener {
+                        filterMode = code
+                        visibleList = when (filterMode) {
+                            "FILES" -> allItems.filter { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url) }
+                            "ALL" -> allItems
+                            else -> allItems.filter { it.category.name == filterMode }
+                        }
+                        linkAdapter.submitVisible(visibleList)
+                    }
+                }
+                chipRow.addView(b)
+            }
+            updatePositiveButtonText()
+        }
+
+        btnSelectAll.setOnClickListener {
+            for (item in visibleList) item.selected = true
+            linkAdapter.submitVisible(visibleList)
+            updatePositiveButtonText()
+        }
+        btnClearAll.setOnClickListener {
+            for (item in visibleList) item.selected = false
+            linkAdapter.submitVisible(visibleList)
+            updatePositiveButtonText()
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Pindai Semua Link Halaman")
+            .setView(root)
+            .setPositiveButton("Unduh Terpilih", null)
+            .setNegativeButton("Tutup", null)
+            .create()
+        dialogRef = dialog
+
+        dialog.setOnShowListener {
+            rebuildFilter()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val chosenUrls = allItems.filter { it.selected }.map { it.url }
+                if (chosenUrls.isEmpty()) {
+                    Toast.makeText(this, "Centang minimal 1 tautan terlebih dahulu.", Toast.LENGTH_SHORT).show()
+                } else {
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(refererUrl) }.getOrNull()
+                    val added = DownloadStore.createBatchTasks(
+                        context = this,
+                        urls = chosenUrls,
+                        connections = DownloadStore.getSettings().defaultSegments,
+                        referer = refererUrl,
+                        cookieHeader = cookies,
+                        userAgent = browserUserAgent
+                    )
+                    DownloadService.wakeup(this)
+                    dialog.dismiss()
+                    selectTab(Tab.DOWNLOADS)
+                    Toast.makeText(this, "$added tautan halaman masuk antrean unduhan.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun decodeJsStringArray(rawEvaluateOutput: String?): List<String> {
+        if (rawEvaluateOutput.isNullOrBlank() || rawEvaluateOutput == "null") return emptyList()
+        return try {
+            // evaluateJavascript returns a JSON-encoded string literal when script returns JSON.stringify(...)
+            val unwrapped = if (rawEvaluateOutput.startsWith("\"") && rawEvaluateOutput.endsWith("\"")) {
+                org.json.JSONTokener(rawEvaluateOutput).nextValue().toString()
+            } else {
+                rawEvaluateOutput
+            }
+            val arr = JSONArray(unwrapped)
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i).trim()
+                if (s.isNotEmpty()) out.add(s)
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 
@@ -1027,18 +1684,27 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         if (items.isEmpty()) return
         val rv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            setPadding(24, 16, 24, 16)
+            val pad = dp(12)
+            setPadding(pad, dp(8), pad, dp(8))
         }
         lateinit var dialog: AlertDialog
         val adapter = GrabbedMediaAdapter { picked ->
             dialog.dismiss()
-            showNewDownloadDialog(
-                initialUrl = picked.url,
-                initialFileName = picked.fileName,
-                referer = picked.referer,
-                cookieHeader = picked.cookieHeader,
-                userAgent = picked.userAgent
-            )
+            val refreshId = pendingRefreshTaskId
+            if (refreshId != null) {
+                exitRefreshLinkMode()
+                refreshTaskAddressSafely(refreshId, picked.url, picked.referer, picked.cookieHeader, picked.userAgent)
+                selectTab(Tab.DOWNLOADS)
+                Toast.makeText(this, "Link baru berhasil disambungkan ke progres lama!", Toast.LENGTH_LONG).show()
+            } else {
+                showNewDownloadDialog(
+                    initialUrl = picked.url,
+                    initialFileName = picked.fileName,
+                    referer = picked.referer,
+                    cookieHeader = picked.cookieHeader,
+                    userAgent = picked.userAgent
+                )
+            }
         }
         rv.adapter = adapter
         adapter.submitList(items)
@@ -1059,12 +1725,16 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             Intent.ACTION_SEND -> {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                 incomingUrl = extractFirstHttpUrl(text)
+                intent.removeExtra(Intent.EXTRA_TEXT)
+                intent.action = null
             }
             Intent.ACTION_VIEW -> {
                 val dataStr = intent.dataString
                 if (DownloadUtils.isHttpUrl(dataStr)) {
                     incomingUrl = dataStr
                 }
+                intent.data = null
+                intent.action = null
             }
         }
         val cleanUrl = incomingUrl ?: return
@@ -1085,7 +1755,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         AlertDialog.Builder(this)
             .setTitle("Tautan Terdeteksi di Papan Klip")
             .setMessage("Ingin mengunduh URL berikut dengan akselerasi multi-segmen?\n\n$url")
-            .setPositiveButton("Unduh File Ini") { _, _ ->
+            .setPositiveButton("Unduh Berkas Ini") { _, _ ->
                 showNewDownloadDialog(initialUrl = url)
             }
             .setNegativeButton("Abaikan", null)
@@ -1117,11 +1787,13 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
     private fun checkSilentOtaBadge() {
         if (!AppUpdateManager.shouldRunSilentLaunchCheck(this)) return
-        Executors.newSingleThreadExecutor().execute {
+        probeExecutor.execute {
             val outcome = AppUpdateManager.checkForUpdate(this, AppUpdateManager.isIncludePreRelease(this))
             if (outcome is AppUpdateManager.CheckOutcome.Success && outcome.release.updateAvailable) {
                 uiHandler.post { viewUpdateBadge.visibility = View.VISIBLE }
             }
         }
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }

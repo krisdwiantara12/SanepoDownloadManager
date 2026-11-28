@@ -4,18 +4,27 @@ import android.content.Context
 import com.sanepo.download.model.DownloadStatus
 import com.sanepo.download.model.DownloadTask
 import com.sanepo.download.model.SegmentState
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.RandomAccessFile
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
+import javax.crypto.CipherInputStream
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.SSLException
 
 class DownloadWorkerRunner(
     private val context: Context,
@@ -23,9 +32,38 @@ class DownloadWorkerRunner(
     private val speedLimiter: SpeedLimiter,
     private val onFinished: (DownloadTask) -> Unit
 ) {
+    private class InsufficientStorageException(msg: String) : IllegalStateException(msg)
+    private class TransientHttpException(val httpCode: Int, msg: String) : RuntimeException(msg)
+
+    private class LiveSegmentSlot(
+        val index: Int,
+        val startByte: Long,
+        endByteInit: Long,
+        downloadedInit: Long
+    ) {
+        val endByte = AtomicLong(endByteInit)
+        val downloaded = AtomicLong(downloadedInit)
+        val active = AtomicBoolean(false)
+        val writeGuard = Any()
+
+        fun toSegmentState(): SegmentState = SegmentState(
+            index = index,
+            startByte = startByte,
+            endByte = endByte.get(),
+            downloadedBytes = downloaded.get(),
+            active = active.get()
+        )
+    }
+
     private val cancelled = AtomicBoolean(false)
     private val pausedByUser = AtomicBoolean(false)
+
+    @Volatile
     private var pauseTargetStatus = DownloadStatus.PAUSED
+
+    @Volatile
+    private var pauseReasonNote: String? = null
+
     private var workerThread: Thread? = null
 
     fun start() {
@@ -36,8 +74,9 @@ class DownloadWorkerRunner(
         t.start()
     }
 
-    fun pause(targetStatus: DownloadStatus = DownloadStatus.PAUSED) {
+    fun pause(targetStatus: DownloadStatus = DownloadStatus.PAUSED, note: String? = null) {
         pauseTargetStatus = targetStatus
+        pauseReasonNote = note
         pausedByUser.set(true)
         cancelled.set(true)
         workerThread?.interrupt()
@@ -50,8 +89,17 @@ class DownloadWorkerRunner(
         workerThread?.interrupt()
     }
 
+    fun awaitStopped(timeoutMs: Long = 3500L) {
+        try {
+            workerThread?.join(timeoutMs)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
     private fun executeTransfer() {
         var current = DownloadStore.getTaskById(taskId) ?: return
+        val initialBytesSnap = current.downloadedBytes
         val partFile = File(
             current.partFilePath.ifBlank {
                 StorageExportHelper.allocatePartFile(context, current.id).absolutePath
@@ -64,6 +112,7 @@ class DownloadWorkerRunner(
                 partFilePath = partFile.absolutePath,
                 status = if (totalBytes <= 0L && !isHlsStream) DownloadStatus.PROBING else DownloadStatus.DOWNLOADING,
                 errorMessage = null,
+                nextRetryAtMs = null,
                 speedBytesPerSec = 0L
             )
         }
@@ -81,6 +130,7 @@ class DownloadWorkerRunner(
                 DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                     copy(
                         status = pauseTargetStatus,
+                        errorMessage = pauseReasonNote,
                         speedBytesPerSec = 0L,
                         etaSeconds = -1L,
                         activeConnections = 0,
@@ -88,71 +138,148 @@ class DownloadWorkerRunner(
                     )
                 }
             } else if (latest != null) {
-                val msg = buildFriendlyError(t)
-                DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-                    copy(
-                        status = DownloadStatus.FAILED,
-                        errorMessage = msg,
-                        speedBytesPerSec = 0L,
-                        etaSeconds = -1L,
-                        activeConnections = 0,
-                        segments = segments.map { it.copy(active = false) }
-                    )
-                }
+                handleTransferFailure(latest, initialBytesSnap, t)
             }
         } finally {
             DownloadStore.getTaskById(taskId)?.let { onFinished(it) }
         }
     }
 
-    private fun runHttpSegmentedDownload(initialTask: DownloadTask, partFile: File) {
-        var task = initialTask
-        // Probe if server metadata is missing (e.g. direct batch or fresh add)
-        if (task.totalBytes <= 0L && task.segments.isEmpty()) {
-            val probe = HttpConnectionHelper.probeUrl(
-                rawUrl = task.url,
-                referer = task.referer,
-                cookieHeader = task.cookieHeader,
-                userAgent = task.userAgent
-            )
-            if (cancelled.get()) throw InterruptedException()
-            val plannedSegments = if (probe.supportsResume && probe.totalBytes > 0L) {
-                DownloadUtils.planSegments(probe.totalBytes, task.requestedConnections)
-            } else {
-                DownloadUtils.planSegments(probe.totalBytes, requestedConnections = 1)
-            }
-            task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-                copy(
-                    url = probe.resolvedUrl,
-                    fileName = if (fileName.startsWith("unduhan_")) probe.fileName else fileName,
-                    mimeType = probe.mimeType,
-                    category = DownloadUtils.classifyCategory(fileName, probe.mimeType),
-                    totalBytes = probe.totalBytes,
-                    supportsResume = probe.supportsResume,
-                    isHlsStream = probe.isHlsStream,
-                    segments = plannedSegments,
-                    status = DownloadStatus.DOWNLOADING
-                )
-            } ?: return
-            if (probe.isHlsStream) {
-                runHlsDownload(task, partFile)
+    private fun handleTransferFailure(latest: DownloadTask, startDownloadedBytes: Long, t: Throwable) {
+        val progressed = latest.downloadedBytes > (startDownloadedBytes + 64 * 1024L)
+        val baseRetryCount = if (progressed) 0 else latest.retryCount
+        val resumableOrUnprobed = latest.supportsResume || latest.totalBytes <= 0L || latest.isHlsStream
+
+        if (isTransientNetworkError(t) && resumableOrUnprobed) {
+            if (!NetworkPowerHelper.hasActiveInternet(context)) {
+                DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                    copy(
+                        status = DownloadStatus.PAUSED_WAITING_NETWORK,
+                        errorMessage = "Sinyal terputus. Unduhan otomatis lanjut saat internet kembali aktif.",
+                        retryCount = 0,
+                        nextRetryAtMs = null,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = -1L,
+                        activeConnections = 0,
+                        segments = segments.map { it.copy(active = false) }
+                    )
+                }
                 return
             }
-        } else if (task.segments.isEmpty()) {
-            val conns = if (task.supportsResume && task.totalBytes > 0L) task.requestedConnections else 1
-            val segs = DownloadUtils.planSegments(task.totalBytes, conns)
-            task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-                copy(segments = segs, status = DownloadStatus.DOWNLOADING)
-            } ?: return
+
+            val backoffScheduleMs = longArrayOf(3_000L, 8_000L, 20_000L)
+            if (baseRetryCount < backoffScheduleMs.size) {
+                val waitMs = backoffScheduleMs[baseRetryCount]
+                val nextAttempt = baseRetryCount + 1
+                DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                    copy(
+                        status = DownloadStatus.QUEUED,
+                        errorMessage = "Koneksi sempat terputus, mencoba ulang otomatis ($nextAttempt/${backoffScheduleMs.size})...",
+                        retryCount = nextAttempt,
+                        nextRetryAtMs = System.currentTimeMillis() + waitMs,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = -1L,
+                        activeConnections = 0,
+                        segments = segments.map { it.copy(active = false) }
+                    )
+                }
+                return
+            }
+        }
+
+        val msg = buildFriendlyError(t)
+        DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+            copy(
+                status = DownloadStatus.FAILED,
+                errorMessage = msg,
+                nextRetryAtMs = null,
+                speedBytesPerSec = 0L,
+                etaSeconds = -1L,
+                activeConnections = 0,
+                segments = segments.map { it.copy(active = false) }
+            )
+        }
+    }
+
+    private fun isTransientNetworkError(t: Throwable): Boolean {
+        if (t is InsufficientStorageException) return false
+        if (t is TransientHttpException) return true
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is UnknownHostException ||
+                cur is SocketTimeoutException ||
+                cur is ConnectException ||
+                cur is SocketException ||
+                cur is EOFException ||
+                cur is SSLException
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun runHttpSegmentedDownload(initialTask: DownloadTask, partFile: File) {
+        var task = initialTask
+        if (task.totalBytes <= 0L || task.segments.isEmpty()) {
+            if (task.totalBytes <= 0L) {
+                val probe = HttpConnectionHelper.probeUrl(
+                    rawUrl = task.url,
+                    referer = task.referer,
+                    cookieHeader = task.cookieHeader,
+                    userAgent = task.userAgent
+                )
+                if (cancelled.get()) throw InterruptedException()
+                val conns = if (probe.supportsResume && probe.totalBytes > 0L) task.requestedConnections else 1
+                val plannedSegments = DownloadUtils.planSegments(probe.totalBytes, conns)
+                val shouldAdoptProbedName = task.fileName.startsWith("unduhan_") ||
+                    task.fileName.startsWith("file_") ||
+                    !task.fileName.contains('.')
+                val resolvedName = if (shouldAdoptProbedName && probe.fileName.isNotBlank()) probe.fileName else task.fileName
+                val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(resolvedName, probe.mimeType)
+                task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                    copy(
+                        url = probe.resolvedUrl,
+                        fileName = resolvedName,
+                        mimeType = effectiveMime,
+                        category = DownloadUtils.classifyCategory(resolvedName, effectiveMime),
+                        totalBytes = probe.totalBytes,
+                        supportsResume = probe.supportsResume,
+                        isHlsStream = probe.isHlsStream,
+                        segments = plannedSegments,
+                        status = DownloadStatus.DOWNLOADING,
+                        errorMessage = null
+                    )
+                } ?: return
+                if (probe.isHlsStream) {
+                    runHlsDownload(task, partFile)
+                    return
+                }
+            } else {
+                val conns = if (task.supportsResume && task.totalBytes > 0L) task.requestedConnections else 1
+                val segs = DownloadUtils.planSegments(task.totalBytes, conns)
+                task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                    copy(segments = segs, status = DownloadStatus.DOWNLOADING, errorMessage = null)
+                } ?: return
+            }
         } else {
-            // Ensure status switches cleanly to DOWNLOADING
             task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                 copy(status = DownloadStatus.DOWNLOADING, errorMessage = null)
             } ?: return
         }
 
+        if (task.totalBytes > 0L) {
+            val neededBytes = (task.totalBytes - task.downloadedBytes).coerceAtLeast(0L)
+            if (!StorageExportHelper.hasEnoughDiskSpace(context, neededBytes)) {
+                throw InsufficientStorageException(
+                    "Penyimpanan penuh. Butuh minimal ${DownloadUtils.formatBytes(neededBytes)} ruang kosong."
+                )
+            }
+        }
+
         val segList = task.segments
-        if (!task.supportsResume || segList.size <= 1) {
+        if (!task.supportsResume || task.totalBytes <= 0L || segList.size <= 1) {
             runSingleStreamTransfer(task, partFile)
         } else {
             runMultiSegmentTransfer(task, segList, partFile)
@@ -162,6 +289,7 @@ class DownloadWorkerRunner(
             DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                 copy(
                     status = pauseTargetStatus,
+                    errorMessage = pauseReasonNote,
                     speedBytesPerSec = 0L,
                     etaSeconds = -1L,
                     activeConnections = 0,
@@ -189,15 +317,33 @@ class DownloadWorkerRunner(
             )
             conn = opened
             val code = conn.responseCode
+            if (code == 408 || code == 429 || code in 500..504) {
+                throw TransientHttpException(code, "Server sedang sibuk (HTTP $code)")
+            }
             if (code !in 200..299) {
                 throw IllegalStateException("Server menolak unduhan (HTTP $code)")
             }
             val append = (code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L)
             val totalLen = if (append) {
-                HttpConnectionHelper.parseTotalFromContentRange(conn.getHeaderField("Content-Range")) ?: task.totalBytes
+                val remoteTotal = HttpConnectionHelper.parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+                if (task.totalBytes > 0L && remoteTotal != null && remoteTotal != task.totalBytes) {
+                    throw IllegalStateException(
+                        "Ukuran file di tautan baru (${DownloadUtils.formatBytes(remoteTotal)}) tidak cocok dengan file lama (${DownloadUtils.formatBytes(task.totalBytes)})."
+                    )
+                }
+                remoteTotal ?: task.totalBytes
             } else {
                 val cl = HttpConnectionHelper.contentLengthLongCompat(conn)
                 if (cl > 0L) cl else task.totalBytes
+            }
+
+            if (totalLen > 0L) {
+                val needed = (totalLen - (if (append) existingLen else 0L)).coerceAtLeast(0L)
+                if (!StorageExportHelper.hasEnoughDiskSpace(context, needed)) {
+                    throw InsufficientStorageException(
+                        "Penyimpanan tidak cukup. Butuh ${DownloadUtils.formatBytes(needed)} ruang kosong."
+                    )
+                }
             }
 
             var written = if (append) existingLen else 0L
@@ -218,7 +364,7 @@ class DownloadWorkerRunner(
                         written += n
                         bytesInTick += n
                         val now = System.currentTimeMillis()
-                        if (now - lastTickMs >= 300L) {
+                        if (now - lastTickMs >= 320L) {
                             val dtSec = maxOf(0.1, (now - lastTickMs) / 1000.0)
                             val speed = (bytesInTick / dtSec).toLong()
                             val eta = if (totalLen > written && speed > 0L) (totalLen - written) / speed else -1L
@@ -240,6 +386,7 @@ class DownloadWorkerRunner(
                                     downloadedBytes = snapWritten,
                                     speedBytesPerSec = speed,
                                     etaSeconds = eta,
+                                    retryCount = 0,
                                     activeConnections = 1,
                                     segments = singleSeg
                                 )
@@ -249,11 +396,15 @@ class DownloadWorkerRunner(
                 }
             }
             if (!cancelled.get()) {
+                if (totalLen > 0L && written < totalLen) {
+                    throw EOFException("Aliran terputus sebelum file selesai ($written / $totalLen byte)")
+                }
                 val finalTotal = if (totalLen > 0L) totalLen else written
                 DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                     copy(
                         totalBytes = finalTotal,
                         downloadedBytes = written,
+                        retryCount = 0,
                         segments = listOf(
                             SegmentState(0, 0L, maxOf(0L, finalTotal - 1L), written, active = false)
                         )
@@ -267,39 +418,60 @@ class DownloadWorkerRunner(
 
     private fun runMultiSegmentTransfer(
         task: DownloadTask,
-        segments: List<SegmentState>,
+        initialSegments: List<SegmentState>,
         partFile: File
     ) {
         if (!partFile.exists()) {
             RandomAccessFile(partFile, "rw").use { it.setLength(0L) }
         }
-        val counters = Array(segments.size) { idx -> AtomicLong(segments[idx].downloadedBytes) }
-        val activeFlags = Array(segments.size) { AtomicBoolean(false) }
+        val liveSlots = CopyOnWriteArrayList<LiveSegmentSlot>(
+            initialSegments.mapIndexed { idx, seg ->
+                LiveSegmentSlot(
+                    index = idx,
+                    startByte = seg.startByte,
+                    endByteInit = seg.endByte,
+                    downloadedInit = seg.downloadedBytes
+                )
+            }
+        )
+        val splitLock = Any()
         val firstFailure = AtomicReference<Throwable?>(null)
-        val latch = CountDownLatch(segments.size)
-        val pool = Executors.newFixedThreadPool(minOf(16, segments.size))
+        val workerCount = minOf(16, liveSlots.size)
+        val latch = CountDownLatch(workerCount)
+        val pool = Executors.newFixedThreadPool(workerCount)
 
-        for (seg in segments) {
+        for (i in 0 until workerCount) {
+            val startSlot = liveSlots[i]
             pool.execute {
+                var currentSlot: LiveSegmentSlot? = startSlot
                 try {
-                    downloadOneSegment(task, seg, counters[seg.index], activeFlags[seg.index], partFile)
+                    while (currentSlot != null && !cancelled.get() && firstFailure.get() == null) {
+                        downloadOneSlot(
+                            task = task,
+                            slot = currentSlot,
+                            slotCountProvider = { liveSlots.size },
+                            partFile = partFile
+                        )
+                        currentSlot.active.set(false)
+                        if (cancelled.get() || firstFailure.get() != null) break
+                        currentSlot = tryStealLargestRemainingSlot(liveSlots, splitLock)
+                    }
                 } catch (t: Throwable) {
                     firstFailure.compareAndSet(null, t)
                 } finally {
-                    activeFlags[seg.index].set(false)
+                    currentSlot?.active?.set(false)
                     latch.countDown()
                 }
             }
         }
 
-        // Progress reporter loop on coordinator thread
-        var prevBytesTotal = counters.sumOf { it.get() }
+        var prevBytesTotal = liveSlots.sumOf { it.downloaded.get() }
         var prevTickMs = System.currentTimeMillis()
         try {
             while (latch.count > 0 && !cancelled.get()) {
-                Thread.sleep(300L)
+                Thread.sleep(320L)
                 val now = System.currentTimeMillis()
-                val curTotal = counters.sumOf { it.get() }
+                val curTotal = liveSlots.sumOf { it.downloaded.get() }
                 val dtSec = maxOf(0.1, (now - prevTickMs) / 1000.0)
                 val delta = maxOf(0L, curTotal - prevBytesTotal)
                 val speed = (delta / dtSec).toLong()
@@ -309,18 +481,14 @@ class DownloadWorkerRunner(
                 val eta = if (task.totalBytes > curTotal && speed > 0L) {
                     (task.totalBytes - curTotal) / speed
                 } else -1L
-                val activeCount = activeFlags.count { it.get() }
-                val segSnapshots = segments.map { s ->
-                    s.copy(
-                        downloadedBytes = counters[s.index].get(),
-                        active = activeFlags[s.index].get()
-                    )
-                }
+                val activeCount = liveSlots.count { it.active.get() }
+                val segSnapshots = liveSlots.map { it.toSegmentState() }
                 DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
                     copy(
                         downloadedBytes = curTotal,
                         speedBytesPerSec = speed,
                         etaSeconds = eta,
+                        retryCount = if (delta > 0L) 0 else retryCount,
                         activeConnections = activeCount,
                         segments = segSnapshots
                     )
@@ -336,13 +504,11 @@ class DownloadWorkerRunner(
             pool.shutdownNow()
         }
 
-        // Persist exact final segment checkpoints before checking errors/pause
-        val finalSegs = segments.map { s ->
-            s.copy(downloadedBytes = counters[s.index].get(), active = false)
-        }
+        val finalSegs = liveSlots.map { it.toSegmentState().copy(active = false) }
+        val finalSum = finalSegs.sumOf { it.downloadedBytes }
         DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
             copy(
-                downloadedBytes = counters.sumOf { it.get() },
+                downloadedBytes = finalSum,
                 activeConnections = 0,
                 segments = finalSegs
             )
@@ -352,25 +518,70 @@ class DownloadWorkerRunner(
         if (err != null && !pausedByUser.get()) {
             throw err
         }
+        if (!cancelled.get() && task.totalBytes > 0L && finalSum < task.totalBytes) {
+            throw EOFException("Unduhan segmen belum lengkap ($finalSum / ${task.totalBytes} byte)")
+        }
     }
 
-    private fun downloadOneSegment(
+    /** Dynamically splits the slowest/largest remaining segment in half when an idle worker finishes early. */
+    private fun tryStealLargestRemainingSlot(
+        liveSlots: CopyOnWriteArrayList<LiveSegmentSlot>,
+        splitLock: Any
+    ): LiveSegmentSlot? {
+        if (!DownloadStore.getSettings().dynamicSegmentSplit) return null
+        synchronized(splitLock) {
+            if (liveSlots.size >= 16) return null
+            val snapshots = liveSlots.map { it.toSegmentState() }
+            val splitPlan = DownloadUtils.computeDynamicSegmentSplit(
+                segments = snapshots,
+                minRemainingToSplit = 2L * 1024L * 1024L,
+                maxSegments = 16
+            ) ?: return null
+
+            val (victimIdx, pair) = splitPlan
+            val (shrunkVictim, stolenState) = pair
+            val victimSlot = liveSlots.getOrNull(victimIdx) ?: return null
+
+            synchronized(victimSlot.writeGuard) {
+                val actualPos = victimSlot.startByte + victimSlot.downloaded.get()
+                if (shrunkVictim.endByte < actualPos + 512 * 1024L) {
+                    return null
+                }
+                val oldEnd = victimSlot.endByte.get()
+                if (stolenState.endByte != oldEnd || stolenState.startByte <= shrunkVictim.endByte) {
+                    return null
+                }
+                victimSlot.endByte.set(shrunkVictim.endByte)
+                val newSlot = LiveSegmentSlot(
+                    index = liveSlots.size,
+                    startByte = stolenState.startByte,
+                    endByteInit = oldEnd,
+                    downloadedInit = 0L
+                )
+                liveSlots.add(newSlot)
+                return newSlot
+            }
+        }
+    }
+
+    private fun downloadOneSlot(
         task: DownloadTask,
-        seg: SegmentState,
-        counter: AtomicLong,
-        activeFlag: AtomicBoolean,
+        slot: LiveSegmentSlot,
+        slotCountProvider: () -> Int,
         partFile: File
     ) {
-        val segLen = seg.lengthBytes()
-        if (counter.get() >= segLen) return
-        activeFlag.set(true)
+        if (slot.downloaded.get() >= (slot.endByte.get() - slot.startByte + 1L)) return
+        slot.active.set(true)
 
         var attempts = 0
         while (!cancelled.get()) {
-            val doneSoFar = counter.get()
+            val targetEnd = slot.endByte.get()
+            val segLen = (targetEnd - slot.startByte + 1L).coerceAtLeast(0L)
+            val doneSoFar = slot.downloaded.get()
             if (doneSoFar >= segLen) break
-            val resumeAt = seg.startByte + doneSoFar
-            val rangeHeader = "bytes=$resumeAt-${seg.endByte}"
+
+            val resumeAt = slot.startByte + doneSoFar
+            val rangeHeader = "bytes=$resumeAt-$targetEnd"
             var conn: HttpURLConnection? = null
             try {
                 val (opened, _) = HttpConnectionHelper.openWithRedirects(
@@ -383,32 +594,63 @@ class DownloadWorkerRunner(
                 )
                 conn = opened
                 val code = conn.responseCode
-                if (code != HttpURLConnection.HTTP_PARTIAL && !(code == HttpURLConnection.HTTP_OK && seg.index == 0)) {
-                    throw IllegalStateException("Segmen ${seg.index + 1} ditolak server (HTTP $code)")
+                if (code == 408 || code == 429 || code in 500..504) {
+                    throw TransientHttpException(code, "Segmen ${slot.index + 1} tertunda (HTTP $code)")
                 }
+                val allowSingleFull200 = (slot.index == 0 && resumeAt == 0L && slotCountProvider() == 1)
+                if (code != HttpURLConnection.HTTP_PARTIAL && !(code == HttpURLConnection.HTTP_OK && allowSingleFull200)) {
+                    throw IllegalStateException(
+                        "Segmen ${slot.index + 1} ditolak server (HTTP $code). Server mengabaikan permintaan HTTP Range."
+                    )
+                }
+                if (code == HttpURLConnection.HTTP_PARTIAL && task.totalBytes > 0L) {
+                    val remoteTotal = HttpConnectionHelper.parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+                    if (remoteTotal != null && remoteTotal != task.totalBytes) {
+                        throw IllegalStateException(
+                            "Ukuran file di tautan baru (${DownloadUtils.formatBytes(remoteTotal)}) berbeda dengan progres lama (${DownloadUtils.formatBytes(task.totalBytes)})."
+                        )
+                    }
+                }
+
                 RandomAccessFile(partFile, "rw").use { raf ->
                     raf.seek(resumeAt)
                     val buf = ByteArray(16 * 1024)
                     conn.inputStream.use { input ->
                         while (!cancelled.get()) {
-                            val rem = segLen - counter.get()
+                            val liveMaxLen = (slot.endByte.get() - slot.startByte + 1L).coerceAtLeast(0L)
+                            val rem = liveMaxLen - slot.downloaded.get()
                             if (rem <= 0L) break
                             val toRead = minOf(buf.size.toLong(), rem).toInt()
                             val n = input.read(buf, 0, toRead)
                             if (n < 0) break
                             if (n == 0) continue
                             speedLimiter.consume(n)
-                            raf.write(buf, 0, n)
-                            counter.addAndGet(n.toLong())
+                            var reachedDynamicSplitEnd = false
+                            synchronized(slot.writeGuard) {
+                                val allowedNow = ((slot.endByte.get() - slot.startByte + 1L) - slot.downloaded.get()).coerceAtLeast(0L)
+                                val safeWrite = minOf(n.toLong(), allowedNow).toInt()
+                                if (safeWrite > 0) {
+                                    raf.write(buf, 0, safeWrite)
+                                    slot.downloaded.addAndGet(safeWrite.toLong())
+                                }
+                                if (safeWrite < n || slot.downloaded.get() >= (slot.endByte.get() - slot.startByte + 1L)) {
+                                    reachedDynamicSplitEnd = true
+                                }
+                            }
+                            if (reachedDynamicSplitEnd) break
                         }
                     }
+                }
+                val remainingAfterStream = (slot.endByte.get() - slot.startByte + 1L) - slot.downloaded.get()
+                if (!cancelled.get() && remainingAfterStream > 0L) {
+                    throw EOFException("Koneksi segmen ${slot.index + 1} terputus dini")
                 }
                 break
             } catch (t: Throwable) {
                 attempts++
-                if (cancelled.get() || attempts >= 3) throw t
+                if (cancelled.get() || !isTransientNetworkError(t) || attempts >= 3) throw t
                 try {
-                    Thread.sleep(700L)
+                    Thread.sleep(800L * attempts)
                 } catch (_: InterruptedException) {
                     return
                 }
@@ -419,7 +661,7 @@ class DownloadWorkerRunner(
     }
 
     private fun runHlsDownload(task: DownloadTask, partFile: File) {
-        var playlistText = ""
+        var playlistText: String
         var resolvedUrl = task.url
         var conn: HttpURLConnection? = null
         try {
@@ -431,8 +673,12 @@ class DownloadWorkerRunner(
             )
             conn = opened
             resolvedUrl = finalUrl
-            if (opened.responseCode !in 200..299) {
-                throw IllegalStateException("Gagal membaca playlist HLS (HTTP ${opened.responseCode})")
+            val code = opened.responseCode
+            if (code == 408 || code == 429 || code in 500..504) {
+                throw TransientHttpException(code, "Server HLS sedang sibuk (HTTP $code)")
+            }
+            if (code !in 200..299) {
+                throw IllegalStateException("Gagal membaca playlist HLS (HTTP $code)")
             }
             playlistText = opened.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
@@ -455,6 +701,10 @@ class DownloadWorkerRunner(
                 resolvedUrl = subUrl
                 playlistText = opened.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 parsed = HlsPlaylistParser.parse(resolvedUrl, playlistText)
+                // Persist selected variant URL so pause/resume stays locked to the exact stream
+                DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
+                    copy(url = subUrl)
+                }
             } finally {
                 subConn?.disconnect()
             }
@@ -474,8 +724,16 @@ class DownloadWorkerRunner(
         val keyCache = HashMap<String, ByteArray>()
         var lastTickMs = System.currentTimeMillis()
         var bytesInTick = 0L
+        val streamBuf = ByteArray(32 * 1024)
 
         FileOutputStream(partFile, alreadyWrittenBytes > 0L).use { outStream ->
+            // Write fMP4 initialization header (#EXT-X-MAP) if starting from segment 0
+            if (resumeIndex == 0 && !parsed.initMapUrl.isNullOrBlank() && !cancelled.get()) {
+                val initBytes = fetchBytes(parsed.initMapUrl, task)
+                outStream.write(initBytes)
+                totalBytesWritten += initBytes.size
+            }
+
             for (idx in resumeIndex until mediaSegs.size) {
                 if (cancelled.get()) break
                 val seg = mediaSegs[idx]
@@ -488,24 +746,43 @@ class DownloadWorkerRunner(
                         userAgent = task.userAgent
                     )
                     segConn = opened
-                    if (opened.responseCode !in 200..299) {
-                        throw IllegalStateException("Segmen video #${idx + 1} gagal (HTTP ${opened.responseCode})")
+                    val code = opened.responseCode
+                    if (code == 408 || code == 429 || code in 500..504) {
+                        throw TransientHttpException(code, "Segmen video #${idx + 1} tertunda (HTTP $code)")
                     }
-                    var segBytes = opened.inputStream.use { it.readBytes() }
-                    speedLimiter.consume(segBytes.size)
+                    if (code !in 200..299) {
+                        throw IllegalStateException("Segmen video #${idx + 1} gagal (HTTP $code)")
+                    }
+
                     val keyInfo = seg.keyInfo
-                    if (keyInfo != null && keyInfo.method == "AES-128" && keyInfo.keyUri != null) {
+                    val sourceStream: InputStream = if (keyInfo != null && keyInfo.method == "AES-128" && keyInfo.keyUri != null) {
                         val keyData = keyCache[keyInfo.keyUri] ?: fetchBytes(keyInfo.keyUri, task).also {
                             keyCache[keyInfo.keyUri] = it
                         }
-                        segBytes = decryptAes128(segBytes, keyData, keyInfo.ivBytes ?: defaultSequenceIv(idx))
+                        val iv = keyInfo.ivBytes ?: HlsPlaylistParser.sequenceToIvBytes(seg.mediaSequence)
+                        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                            init(Cipher.DECRYPT_MODE, SecretKeySpec(keyData, "AES"), IvParameterSpec(iv))
+                        }
+                        CipherInputStream(opened.inputStream, cipher)
+                    } else {
+                        opened.inputStream
                     }
-                    outStream.write(segBytes)
-                    totalBytesWritten += segBytes.size
-                    bytesInTick += segBytes.size
+
+                    sourceStream.use { input ->
+                        while (!cancelled.get()) {
+                            val n = input.read(streamBuf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            speedLimiter.consume(n)
+                            outStream.write(streamBuf, 0, n)
+                            totalBytesWritten += n
+                            bytesInTick += n
+                        }
+                    }
+                    if (cancelled.get()) break
 
                     val now = System.currentTimeMillis()
-                    if (now - lastTickMs >= 250L || idx == mediaSegs.lastIndex) {
+                    if (now - lastTickMs >= 280L || idx == mediaSegs.lastIndex) {
                         val dtSec = maxOf(0.1, (now - lastTickMs) / 1000.0)
                         val speed = (bytesInTick / dtSec).toLong()
                         lastTickMs = now
@@ -516,13 +793,12 @@ class DownloadWorkerRunner(
                             val filled = completedChunks >= binEndChunk
                             SegmentState(
                                 index = binIdx,
-                                startByte = idx.toLong(),
-                                endByte = mediaSegs.size.toLong(),
-                                downloadedBytes = if (filled) 1L else if (completedChunks * visualBins / mediaSegs.size == binIdx) 1L else 0L,
-                                active = (completedChunks * visualBins / mediaSegs.size) == binIdx
+                                startByte = 0L,
+                                endByte = 1L,
+                                downloadedBytes = if (filled) 2L else if ((completedChunks * visualBins) / mediaSegs.size == binIdx) 1L else 0L,
+                                active = (completedChunks * visualBins) / mediaSegs.size == binIdx
                             )
                         }
-                        // Store exact completed TS index in segment 0 checkpoint metadata when paused
                         val checkpointSegs = if (visualSegs.isNotEmpty()) {
                             listOf(
                                 visualSegs.first().copy(
@@ -543,6 +819,7 @@ class DownloadWorkerRunner(
                                 downloadedBytes = totalBytesWritten,
                                 speedBytesPerSec = speed,
                                 etaSeconds = eta,
+                                retryCount = 0,
                                 activeConnections = 1,
                                 segments = checkpointSegs
                             )
@@ -559,6 +836,7 @@ class DownloadWorkerRunner(
             DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                 copy(
                     status = pauseTargetStatus,
+                    errorMessage = pauseReasonNote,
                     speedBytesPerSec = 0L,
                     etaSeconds = -1L,
                     activeConnections = 0
@@ -586,29 +864,13 @@ class DownloadWorkerRunner(
         }
     }
 
-    private fun decryptAes128(data: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
-        return cipher.doFinal(data)
-    }
-
-    private fun defaultSequenceIv(seq: Int): ByteArray {
-        val iv = ByteArray(16)
-        iv[12] = ((seq ushr 24) and 0xFF).toByte()
-        iv[13] = ((seq ushr 16) and 0xFF).toByte()
-        iv[14] = ((seq ushr 8) and 0xFF).toByte()
-        iv[15] = (seq and 0xFF).toByte()
-        return iv
-    }
-
     private fun finalizeAndPublish(task: DownloadTask, partFile: File) {
         DownloadStore.mutateTask(taskId, saveToDisk = false, forceUi = true) {
             copy(status = DownloadStatus.ASSEMBLING, speedBytesPerSec = 0L, activeConnections = 0)
         }
         val latest = DownloadStore.getTaskById(taskId) ?: task
         val finalSize = partFile.length()
-        val sha256 = StorageExportHelper.computeSha256(partFile)
-        val publishedTarget = StorageExportHelper.publishToPublicDownloads(
+        val (publishedTarget, sha256) = StorageExportHelper.publishAndHashSinglePass(
             context = context,
             partFile = partFile,
             desiredName = latest.fileName,
@@ -621,6 +883,9 @@ class DownloadWorkerRunner(
                 downloadedBytes = finalSize,
                 speedBytesPerSec = 0L,
                 etaSeconds = 0L,
+                retryCount = 0,
+                nextRetryAtMs = null,
+                errorMessage = null,
                 activeConnections = 0,
                 status = DownloadStatus.COMPLETED,
                 outputUriOrPath = publishedTarget,
@@ -634,10 +899,11 @@ class DownloadWorkerRunner(
     private fun buildFriendlyError(t: Throwable): String {
         val msg = t.message.orEmpty()
         return when {
+            t is InsufficientStorageException -> msg
             msg.contains("403") || msg.contains("401") || msg.contains("410") ->
-                "$msg. Ketuk 'Perbarui Link' untuk menempel alamat baru lalu lanjutkan!"
+                "$msg. Ketuk 'Perbarui Link' untuk menyegarkan alamat unduhan tanpa mengulang dari 0%."
             msg.contains("UnknownHost", ignoreCase = true) || msg.contains("ConnectException", ignoreCase = true) ->
-                "Koneksi terputus ($msg). Periksa internet lalu ketuk Lanjutkan."
+                "Koneksi terputus ($msg). Periksa internet lalu ketuk Lanjut."
             else -> msg.ifBlank { t.javaClass.simpleName }
         }
     }

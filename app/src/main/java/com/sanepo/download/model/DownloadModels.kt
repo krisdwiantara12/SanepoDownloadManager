@@ -16,6 +16,8 @@ enum class DownloadStatus(val label: String) {
     ASSEMBLING("Menyelesaikan..."),
     PAUSED("Dijeda"),
     PAUSED_WAITING_WIFI("Menunggu Wi-Fi"),
+    PAUSED_WAITING_NETWORK("Menunggu Sinyal Pulih"),
+    PAUSED_LOW_BATTERY("Menunggu Daya / Baterai"),
     SCHEDULED("Terjadwal"),
     COMPLETED("Selesai"),
     FAILED("Gagal / Link Kedaluwarsa")
@@ -29,6 +31,8 @@ data class SegmentState(
     val active: Boolean = false
 ) {
     fun lengthBytes(): Long = if (endByte >= startByte) (endByte - startByte + 1L) else 0L
+
+    fun remainingBytes(): Long = (lengthBytes() - downloadedBytes).coerceAtLeast(0L)
 
     fun progressFraction(): Float {
         val len = lengthBytes()
@@ -57,6 +61,8 @@ data class DownloadTask(
     val segments: List<SegmentState> = emptyList(),
     val status: DownloadStatus = DownloadStatus.QUEUED,
     val errorMessage: String? = null,
+    val retryCount: Int = 0,
+    val nextRetryAtMs: Long? = null,
     val scheduledAtMs: Long? = null,
     val partFilePath: String = "",
     val outputUriOrPath: String? = null,
@@ -84,14 +90,31 @@ data class GrabbedMediaItem(
     val detectedAtMs: Long = System.currentTimeMillis()
 )
 
+data class PageLinkItem(
+    val url: String,
+    val fileName: String,
+    val extension: String,
+    val category: DownloadCategory,
+    var selected: Boolean = true
+)
+
+data class ZipPreviewInfo(
+    val totalEntries: Int,
+    val totalUncompressedBytes: Long,
+    val sampleEntries: List<String>
+)
+
 data class GlobalDmSettings(
     val defaultSegments: Int = 8,
     val maxConcurrentDownloads: Int = 2,
     val speedLimitKbps: Int = 0,
     val wifiOnly: Boolean = false,
     val clipboardMonitorEnabled: Boolean = false,
-    val stopWhenQueueDone: Boolean = false,
-    val scheduledStopMinutesOfDay: Int = -1
+    val stopWhenQueueDone: Boolean = true,
+    val scheduledStopMinutesOfDay: Int = -1,
+    val dynamicSegmentSplit: Boolean = true,
+    val batteryGuardEnabled: Boolean = true,
+    val chargingOnly: Boolean = false
 )
 
 data class UrlProbeResult(

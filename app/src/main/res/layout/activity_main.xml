@@ -347,6 +347,42 @@
                 android:progressTint="@color/accent_fill"
                 android:visibility="gone" />
 
+            <!-- Auto-Refresh Expired Link Mode Banner -->
+            <LinearLayout
+                android:id="@+id/bannerRefreshLinkMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_well_warn"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="8dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvRefreshLinkInfo"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
+                    android:layout_weight="1"
+                    android:text="Mode Segarkan Link: ketuk tombol unduh di halaman ini untuk menyambung progres otomatis."
+                    android:textColor="@color/status_warn"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnCancelRefreshMode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_keycap_btn"
+                    android:minHeight="48dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="Batal"
+                    android:textAllCaps="false"
+                    android:textColor="@color/ink_primary"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
             <!-- Web Error State Banner -->
             <LinearLayout
                 android:id="@+id/bannerWebError"
@@ -387,24 +423,40 @@
                 android:layout_height="0dp"
                 android:layout_weight="1" />
 
-            <!-- Live Media Grabber Tray -->
+            <!-- Live Media & Page Link Grabber Tray -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:background="@color/bg_console"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:padding="10dp">
+                android:padding="8dp">
 
                 <TextView
                     android:id="@+id/tvGrabberCount"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
+                    android:layout_marginEnd="6dp"
                     android:layout_weight="1"
-                    android:text="Menunggu media atau link unduhan di halaman..."
+                    android:maxLines="2"
+                    android:text="Menunggu media atau pindai link halaman..."
                     android:textColor="@color/ink_secondary"
-                    android:textSize="12sp"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnScanAllPageLinks"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_keycap_btn"
+                    android:minHeight="48dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="Pindai Link"
+                    android:textAllCaps="false"
+                    android:textColor="@color/ink_primary"
+                    android:textSize="11sp"
                     android:textStyle="bold" />
 
                 <Button
@@ -414,12 +466,12 @@
                     android:background="@drawable/bg_keycap_btn"
                     android:enabled="false"
                     android:minHeight="48dp"
-                    android:paddingStart="14dp"
-                    android:paddingEnd="14dp"
-                    android:text="Tangkap Media (0)"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="Media (0)"
                     android:textAllCaps="false"
                     android:textColor="@color/ink_primary"
-                    android:textSize="12sp"
+                    android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
         </LinearLayout>
@@ -581,11 +633,21 @@
                             android:textStyle="bold" />
                     </LinearLayout>
 
+                    <CheckBox
+                        android:id="@+id/cbDynamicSplit"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:minHeight="48dp"
+                        android:text="Bagi segmen lambat otomatis di akhir unduhan (Dynamic Split ala IDM)"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp" />
+
                     <Button
                         android:id="@+id/btnSpeedLimitPicker"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
+                        android:layout_marginTop="8dp"
                         android:background="@drawable/bg_keycap_btn"
                         android:minHeight="48dp"
                         android:text="Batas Kecepatan: Tanpa Batas"
@@ -606,7 +668,7 @@
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Aturan Jaringan &amp; Penjadwalan"
+                        android:text="Aturan Jaringan, Baterai &amp; Penjadwalan"
                         android:textColor="@color/ink_primary"
                         android:textSize="15sp"
                         android:textStyle="bold" />
@@ -618,6 +680,24 @@
                         android:layout_marginTop="6dp"
                         android:minHeight="48dp"
                         android:text="Hanya unduh saat terhubung Wi-Fi (otomatis jeda di kuota seluler)"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp" />
+
+                    <CheckBox
+                        android:id="@+id/cbBatteryGuard"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="Pelindung baterai: jeda otomatis saat baterai di bawah 15% &amp; lanjut saat dicas"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp" />
+
+                    <CheckBox
+                        android:id="@+id/cbChargingOnly"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="Hanya unduh saat perangkat sedang mengisi daya (mode antrean malam)"
                         android:textColor="@color/ink_primary"
                         android:textSize="13sp" />
 
@@ -635,7 +715,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:minHeight="48dp"
-                        android:text="Matikan pengawasan antrean otomatis setelah semua file selesai"
+                        android:text="Matikan servis latar otomatis segera setelah antrean selesai (0% baterai idle)"
                         android:textColor="@color/ink_primary"
                         android:textSize="13sp" />
 
@@ -674,6 +754,40 @@
                             android:visibility="gone" />
                     </LinearLayout>
 
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btnImportTxt"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_keycap_btn"
+                            android:minHeight="48dp"
+                            android:text="Impor URL (.txt)"
+                            android:textAllCaps="false"
+                            android:textColor="@color/ink_primary"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <Button
+                            android:id="@+id/btnExportTxt"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_keycap_btn"
+                            android:minHeight="48dp"
+                            android:text="Ekspor URL (.txt)"
+                            android:textAllCaps="false"
+                            android:textColor="@color/ink_primary"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
                     <Button
                         android:id="@+id/btnClearCompletedList"
                         android:layout_width="match_parent"
@@ -695,7 +809,7 @@
         android:layout_height="1dp"
         android:background="@color/stroke_subtle" />
 
-    <!-- Bottom 3-Tab Navigation Dock (Matches Approved A3 Layout) -->
+    <!-- Bottom 3-Tab Navigation Dock -->
     <LinearLayout
         android:id="@+id/bottomNavBar"
         android:layout_width="match_parent"
