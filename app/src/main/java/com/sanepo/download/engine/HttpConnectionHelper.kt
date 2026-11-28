@@ -117,14 +117,25 @@ object HttpConnectionHelper {
                 readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
                 useCaches = false
-                setRequestProperty("User-Agent", userAgent?.ifBlank { null } ?: DEFAULT_USER_AGENT)
+                val activeUa = userAgent?.ifBlank { null } ?: DEFAULT_USER_AGENT
+                setRequestProperty("User-Agent", activeUa)
                 setRequestProperty(
                     "Accept",
-                    acceptHeader ?: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                    acceptHeader ?: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
                 )
                 setRequestProperty("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
                 if (acceptEncoding.isNotBlank()) {
                     setRequestProperty("Accept-Encoding", acceptEncoding)
+                }
+                if (currentMethod == "GET" && extraHeaders.isEmpty() && !hostKey.contains("googlevideo.com")) {
+                    val isDesktopUa = activeUa.contains("Windows NT", ignoreCase = true)
+                    setRequestProperty("Sec-CH-UA", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+                    setRequestProperty("Sec-CH-UA-Mobile", if (isDesktopUa) "?0" else "?1")
+                    setRequestProperty("Sec-CH-UA-Platform", if (isDesktopUa) "\"Windows\"" else "\"Android\"")
+                    setRequestProperty("Sec-Fetch-Dest", "document")
+                    setRequestProperty("Sec-Fetch-Mode", "navigate")
+                    setRequestProperty("Sec-Fetch-Site", if (!effectiveReferer.isNullOrBlank()) "cross-site" else "none")
+                    setRequestProperty("Upgrade-Insecure-Requests", "1")
                 }
                 if (!effectiveReferer.isNullOrBlank()) {
                     setRequestProperty("Referer", effectiveReferer)
@@ -263,14 +274,14 @@ object HttpConnectionHelper {
         val cleanUrl = normalizeRequestUrl(rawUrl)
 
         // Primary yt-dlp extraction for YouTube, Shorts, TikTok, IG, FB, X, Reddit, etc.
-        if (YtDlpEngine.shouldRouteDirectToYtDlp(cleanUrl)) {
-            val hookResult = runCatching {
-                ytDlpProbeHook?.invoke(cleanUrl, referer, cookieHeader, userAgent)
-            }.getOrNull()
-            if (hookResult != null) return hookResult
+        val ytHook = ytDlpProbeHook
+        val effectiveYtUrl = YtDlpEngine.resolveEffectiveYtDlpTarget(cleanUrl, referer)
+        if (effectiveYtUrl != null && ytHook != null) {
+            return ytHook.invoke(effectiveYtUrl, referer, cookieHeader, userAgent)
+                ?: throw IllegalStateException("Ekstraksi yt-dlp tidak mengembalikan aliran")
         }
 
-        // Direct YouTube / YouTube Shorts fallback via multi-client Innertube if yt-dlp hook unavailable
+        // Direct YouTube / YouTube Shorts fallback ONLY when no yt-dlp runtime is attached (e.g. JVM unit tests)
         val ytVideoId = SocialMediaExtractor.extractYoutubeVideoId(cleanUrl)
         if (ytVideoId != null) {
             val ytProbe = probeYoutubeVideo(cleanUrl, ytVideoId, referer, cookieHeader)

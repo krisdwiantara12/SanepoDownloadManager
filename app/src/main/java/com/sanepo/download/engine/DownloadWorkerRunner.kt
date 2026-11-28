@@ -122,8 +122,14 @@ class DownloadWorkerRunner(
 
         try {
             current = DownloadStore.getTaskById(taskId) ?: return
-            if (current.useYtDlp || YtDlpEngine.shouldRouteDirectToYtDlp(current.url)) {
-                runYtDlpDownload(current)
+            val effectiveYtUrl = YtDlpEngine.resolveEffectiveYtDlpTarget(current.url, current.referer)
+            if (current.useYtDlp || effectiveYtUrl != null) {
+                val upgradedTask = if (effectiveYtUrl != null && effectiveYtUrl != current.url) {
+                    DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                        copy(url = effectiveYtUrl, useYtDlp = true)
+                    } ?: current.copy(url = effectiveYtUrl, useYtDlp = true)
+                } else current
+                runYtDlpDownload(upgradedTask)
             } else if (current.isHlsStream) {
                 runHlsDownload(current, partFile)
             } else {
@@ -318,56 +324,79 @@ class DownloadWorkerRunner(
         }
 
         val segList = task.segments
-        if (!task.supportsResume || task.totalBytes <= 0L || segList.size <= 1) {
-            runSingleStreamTransfer(task, partFile)
-        } else {
-            try {
-                runMultiSegmentTransfer(task, segList, partFile)
-            } catch (t: Throwable) {
-                val httpCode = when (t) {
-                    is HttpStatusRejectionException -> t.httpCode
-                    is TransientHttpException -> t.httpCode
-                    else -> -1
-                }
-                val canDowngrade = !pausedByUser.get() &&
-                    (httpCode == HttpURLConnection.HTTP_FORBIDDEN ||
-                        httpCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
-                        httpCode == 416 ||
-                        httpCode == 429)
-                if (!canDowngrade) throw t
-
-                // Clear sibling abort flag triggered by runMultiSegmentTransfer before clean 1-stream fallback
-                cancelled.set(false)
+        try {
+            if (!task.supportsResume || task.totalBytes <= 0L || segList.size <= 1) {
+                runSingleStreamTransfer(task, partFile)
+            } else {
                 try {
-                    Thread.sleep(350L)
-                } catch (_: InterruptedException) {
-                    return
+                    runMultiSegmentTransfer(task, segList, partFile)
+                } catch (t: Throwable) {
+                    val httpCode = when (t) {
+                        is HttpStatusRejectionException -> t.httpCode
+                        is TransientHttpException -> t.httpCode
+                        else -> -1
+                    }
+                    val canDowngrade = !pausedByUser.get() &&
+                        (httpCode == HttpURLConnection.HTTP_FORBIDDEN ||
+                            httpCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
+                            httpCode == 416 ||
+                            httpCode == 429)
+                    if (!canDowngrade) throw t
+
+                    // Clear sibling abort flag triggered by runMultiSegmentTransfer before clean 1-stream fallback
+                    cancelled.set(false)
+                    try {
+                        Thread.sleep(350L)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                    val refreshed = tryRefreshTaskFromReferer(task) ?: task
+                    if (partFile.exists()) {
+                        partFile.delete()
+                    }
+                    val keepResumeOnSingle = (httpCode != 416 && refreshed.supportsResume && refreshed.totalBytes > 0L)
+                    val fallbackSegs = DownloadUtils.planSegments(refreshed.totalBytes, 1)
+                    val downgraded = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                        copy(
+                            url = refreshed.url,
+                            totalBytes = refreshed.totalBytes,
+                            downloadedBytes = 0L,
+                            requestedConnections = 1,
+                            supportsResume = keepResumeOnSingle,
+                            userAgent = refreshed.userAgent,
+                            referer = refreshed.referer,
+                            segments = fallbackSegs,
+                            errorMessage = null
+                        )
+                    } ?: return
+                    if (downgraded.isHlsStream) {
+                        runHlsDownload(downgraded, partFile)
+                        return
+                    }
+                    runSingleStreamTransfer(downgraded, partFile)
                 }
-                val refreshed = tryRefreshTaskFromReferer(task) ?: task
-                if (partFile.exists()) {
-                    partFile.delete()
-                }
-                val keepResumeOnSingle = (httpCode != 416 && refreshed.supportsResume && refreshed.totalBytes > 0L)
-                val fallbackSegs = DownloadUtils.planSegments(refreshed.totalBytes, 1)
-                val downgraded = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-                    copy(
-                        url = refreshed.url,
-                        totalBytes = refreshed.totalBytes,
-                        downloadedBytes = 0L,
-                        requestedConnections = 1,
-                        supportsResume = keepResumeOnSingle,
-                        userAgent = refreshed.userAgent,
-                        referer = refreshed.referer,
-                        segments = fallbackSegs,
-                        errorMessage = null
-                    )
-                } ?: return
-                if (downgraded.isHlsStream) {
-                    runHlsDownload(downgraded, partFile)
-                    return
-                }
-                runSingleStreamTransfer(downgraded, partFile)
             }
+        } catch (rej: HttpStatusRejectionException) {
+            val escalationTarget = YtDlpEngine.resolveEffectiveYtDlpTarget(task.url, task.referer)
+                ?: task.referer?.takeIf { DownloadUtils.isHttpUrl(it) }
+                ?: task.url
+            val canTryYtDlpRescue = !pausedByUser.get() &&
+                (rej.httpCode == HttpURLConnection.HTTP_FORBIDDEN || rej.httpCode == HttpURLConnection.HTTP_UNAUTHORIZED) &&
+                !DownloadUtils.hasDirectBinaryOrArchiveExtension(escalationTarget) &&
+                HttpConnectionHelper.ytDlpProbeHook != null
+            if (!canTryYtDlpRescue) throw rej
+
+            cancelled.set(false)
+            if (partFile.exists()) partFile.delete()
+            val rescuedTask = task.copy(url = escalationTarget, useYtDlp = true)
+            val rescueOutcome = runCatching { runYtDlpDownload(rescuedTask) }
+            if (rescueOutcome.isSuccess) return
+            if (pausedByUser.get()) throw rej
+            val ytErr = rescueOutcome.exceptionOrNull()
+            if (ytErr != null && ytErr !is InterruptedException && !ytErr.message.orEmpty().contains("Unsupported URL", ignoreCase = true)) {
+                throw ytErr
+            }
+            throw rej
         }
 
         if (cancelled.get()) {

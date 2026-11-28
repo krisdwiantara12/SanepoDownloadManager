@@ -1,12 +1,12 @@
 {
-  "tagName": "v1.5.0",
-  "releaseName": "Sanepo Download Manager v1.5.0",
-  "body": "v1.5.0: Integrasi mesin yt-dlp asli (io.github.junkfood02.youtubedl-android 0.18.1) lengkap dengan runtime JavaScript QuickJS (libqjs.so) dan FFmpeg bawaan (build arm64-v8a, Android 7.0+): mengatasi tantangan JS n-sig YouTube/Shorts & HTTP 403, mendukung ekstraksi 1000+ situs video/sosmed, penggabungan otomatis video HD 1080p/2K/4K + audio serta konversi Audio MP3 lewat FFmpeg, ekspor cookie Netscape otomatis dari Browser Internal, fallback yt-dlp untuk tautan web bermasalah, dan tombol Update Inti yt-dlp (Stabil/Nightly) langsung di aplikasi tanpa harus menunggu build APK baru. Unduhan file langsung (.zip/.apk/.pdf/.iso/M3U8) tetap berjalan cepat memakai mesin 16-segmen IDM Sanepo.",
-  "publishedAt": "2026-11-28T17:32:00Z",
+  "tagName": "v1.6.0",
+  "releaseName": "Sanepo Download Manager v1.6.0",
+  "body": "v1.6.0: Solusi mendalam anti-HTTP 403 berbasis pola GitHub YTDLnis/Seal/yt-dlp: (1) membundel inti terbaru yt-dlp 2026.11.24.232653 langsung di APK menggantikan versi 2025.11.12 bawaan AAR dengan auto-upgrade di perangkat; (2) memasang Pembangkit PO Token BotGuard di perangkat (po_token.html + YouTubePoTokenProvider melalui WebView offline + /api/jnn/v1); (3) waterfall ekstraksi 3-lapis otomatis (Standard -> WebView PO Token web/mweb + --remote-components ejs:github + IPv4 -> fallback multi-klien tv/android/web_safari/visionos); (4) menutup celah URL googlevideo.com dari Browser Internal maupun fallback HTTP agar selalu masuk yt-dlp + penyaringan cookie khusus sesi login; dan (5) penambahan header Chrome Sec-CH-UA / Sec-Fetch-* serta eskalasi penyelamat yt-dlp untuk unduhan web 403.",
+  "publishedAt": "2026-11-28T18:30:00Z",
   "htmlUrl": "https://github.com/krisdwiantara12/SanepoDownloadManager/releases",
   "isPreRelease": false,
-  "apkAssetName": "SanepoDownloadManager-v1.5.0.apk",
-  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.5.0.apk",
-  "apkSizeBytes": 54754122,
-  "expectedSha256": "3dfc6839ae464da84ad04150ed6e4edad08a5671fe81ee2c2a8323f9991e193d"
+  "apkAssetName": "SanepoDownloadManager-v1.6.0.apk",
+  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.6.0.apk",
+  "apkSizeBytes": 57703805,
+  "expectedSha256": "98a4c85ed1fd3db64039ba20323d0ff2476ee270f5326e0b97d102548cb03cba"
 }

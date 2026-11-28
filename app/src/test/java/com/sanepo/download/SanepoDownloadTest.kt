@@ -8,6 +8,8 @@ import com.sanepo.download.engine.HttpConnectionHelper
 import com.sanepo.download.engine.SocialMediaExtractor
 import com.sanepo.download.engine.SpeedLimiter
 import com.sanepo.download.engine.StorageExportHelper
+import com.sanepo.download.engine.YouTubePoTokenProvider
+import com.sanepo.download.engine.YouTubePoTokens
 import com.sanepo.download.engine.YtDlpEngine
 import com.sanepo.download.engine.ZipArchiveHelper
 import com.sanepo.download.model.DownloadCategory
@@ -494,5 +496,56 @@ class SanepoDownloadTest {
         assertNotNull(decoded)
         assertTrue(decoded!!.useYtDlp)
         assertEquals(origTask.ytDlpFormatSelector, decoded.ytDlpFormatSelector)
+    }
+
+    @Test
+    fun poTokenParserAuthCookieFilterAndGooglevideoEscalationWorkAccurately() {
+        assertFalse(YtDlpEngine.hasYouTubeAuthCookies("VISITOR_INFO1_LIVE=xyz; YSC=abc; PREF=f1=50000000"))
+        assertTrue(YtDlpEngine.hasYouTubeAuthCookies("VISITOR_INFO1_LIVE=xyz; SID=real_session_token; SAPISID=hash123"))
+
+        assertEquals(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            YtDlpEngine.resolveEffectiveYtDlpTarget(
+                "https://rr1---sn-42u.googlevideo.com/videoplayback?itag=18",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            )
+        )
+        assertNull(
+            YtDlpEngine.resolveEffectiveYtDlpTarget(
+                "https://cdn.example.com/archive.zip",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            )
+        )
+
+        val poArgs = YtDlpEngine.buildYouTubePoTokenExtractorArgs(
+            YouTubePoTokens(
+                visitorData = "CgtTestVisitor==",
+                streamingPoToken = "gvsPot123",
+                playerPoToken = "playerPot456"
+            ),
+            videoId = "dQw4w9WgXcQ"
+        )
+        assertTrue(poArgs.contains("web.gvs+gvsPot123"))
+        assertTrue(poArgs.contains("mweb.gvs+gvsPot123"))
+        assertTrue(poArgs.contains("web.player+playerPot456"))
+        assertTrue(poArgs.contains("visitor_data=CgtTestVisitor=="))
+
+        val sampleBytes = byteArrayOf(1, 2, 65, 90, -1, 0)
+        val encoded = YouTubePoTokenProvider.encodeBase64Url(sampleBytes)
+        assertArrayEquals(sampleBytes, YouTubePoTokenProvider.decodeBase64Url(encoded))
+        assertEquals(
+            "AQID",
+            YouTubePoTokenProvider.u8CsvToBase64Url("1,2,3")
+        )
+
+        val rawChallenge = """["msg",["mid",["var x=1;"],null,"hash1","prog1","bgGlobal",null,"expBlob"]]"""
+        val parsedChallenge = YouTubePoTokenProvider.parseChallengeDataJson(rawChallenge)
+        assertTrue(parsedChallenge.contains("\"globalName\":\"bgGlobal\""))
+        assertTrue(parsedChallenge.contains("\"program\":\"prog1\""))
+        assertTrue(parsedChallenge.contains("var x=1;"))
+
+        val (tokenJs, ttl) = YouTubePoTokenProvider.parseIntegrityTokenDataJson("""["AQID",43200]""")
+        assertEquals("new Uint8Array([1,2,3])", tokenJs)
+        assertEquals(43200L, ttl)
     }
 }

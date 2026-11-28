@@ -34,6 +34,7 @@ import com.sanepo.download.engine.DownloadWorkerRunner
 import com.sanepo.download.engine.NetworkPowerHelper
 import com.sanepo.download.engine.SpeedLimiter
 import com.sanepo.download.engine.StorageExportHelper
+import com.sanepo.download.engine.YouTubePoTokenProvider
 import com.sanepo.download.model.DownloadStatus
 import com.sanepo.download.model.DownloadTask
 import com.sanepo.download.ui.MainActivity
@@ -293,6 +294,7 @@ class DownloadService : Service() {
             runner.pause(DownloadStatus.PAUSED)
         }
         activeRunners.clear()
+        YouTubePoTokenProvider.release()
         DownloadStore.flushToDiskNow()
         releaseWakeLock()
         super.onDestroy()

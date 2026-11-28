@@ -1051,12 +1051,20 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                                 }
                             }
                         }.onFailure { err ->
-                            tvProbe.text = "Gagal memeriksa tautan: ${err.message ?: err.javaClass.simpleName}"
-                            tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_err))
-                            val plat = SocialMediaExtractor.detectSocialPlatformName(rawUrl)
-                            if (plat != null) {
+                            val isYtSupported = YtDlpEngine.resolveEffectiveYtDlpTarget(rawUrl, referer) != null
+                            if (isYtSupported) {
+                                tvProbe.text = "Info awal lambat/tertahan (${err.message ?: "403"}). Ketuk 'Unduh Sekarang' untuk mode PO Token & Client Fallback otomatis."
+                                tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_warn))
                                 btnBrowserSniff.visibility = View.VISIBLE
-                                btnBrowserSniff.text = "Buka $plat di Browser Internal"
+                                btnBrowserSniff.text = "Atau Buka di Browser Internal (Login)"
+                            } else {
+                                tvProbe.text = "Gagal memeriksa tautan: ${err.message ?: err.javaClass.simpleName}"
+                                tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_err))
+                                val plat = SocialMediaExtractor.detectSocialPlatformName(rawUrl)
+                                if (plat != null) {
+                                    btnBrowserSniff.visibility = View.VISIBLE
+                                    btnBrowserSniff.text = "Buka $plat di Browser Internal"
+                                }
                             }
                         }
                     }
@@ -1101,8 +1109,12 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     var defaultName = probe?.fileName ?: DownloadUtils.resolveFileName(finalUrl, null, null)
                     var chosenUa = userAgent
                     var chosenReferer = referer ?: if (probe?.isHtmlPage == true) finalUrl else null
-                    var chosenUseYtDlp = YtDlpEngine.shouldRouteDirectToYtDlp(finalUrl)
+                    var chosenUseYtDlp = YtDlpEngine.resolveEffectiveYtDlpTarget(finalUrl, chosenReferer) != null
                     var chosenYtDlpFormat: String? = null
+                    val ytUpgradedUrl = YtDlpEngine.resolveEffectiveYtDlpTarget(finalUrl, chosenReferer)
+                    if (ytUpgradedUrl != null && ytUpgradedUrl != finalUrl) {
+                        finalUrl = ytUpgradedUrl
+                    }
 
                     if (probe != null && probe.extractedStreams.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
                         val selIdx = spinnerVariants.selectedItemPosition
@@ -2260,17 +2272,20 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         lateinit var dialog: AlertDialog
         val adapter = GrabbedMediaAdapter { picked ->
             dialog.dismiss()
+            val upgradedUrl = YtDlpEngine.resolveEffectiveYtDlpTarget(picked.url, picked.referer ?: activePageUrl)
+            val effectiveTargetUrl = upgradedUrl ?: picked.url
+            val effectiveRef = picked.referer ?: activePageUrl
             val refreshId = pendingRefreshTaskId
             if (refreshId != null) {
                 exitRefreshLinkMode()
-                refreshTaskAddressSafely(refreshId, picked.url, picked.referer, picked.cookieHeader, picked.userAgent)
+                refreshTaskAddressSafely(refreshId, effectiveTargetUrl, effectiveRef, picked.cookieHeader, picked.userAgent)
                 selectTab(Tab.DOWNLOADS)
                 Toast.makeText(this, "Link baru berhasil disambungkan ke progres lama!", Toast.LENGTH_LONG).show()
             } else {
                 showNewDownloadDialog(
-                    initialUrl = picked.url,
-                    initialFileName = picked.fileName,
-                    referer = picked.referer,
+                    initialUrl = effectiveTargetUrl,
+                    initialFileName = if (upgradedUrl != null) null else picked.fileName,
+                    referer = effectiveRef,
                     cookieHeader = picked.cookieHeader,
                     userAgent = picked.userAgent
                 )

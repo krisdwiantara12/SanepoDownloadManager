@@ -31,19 +31,30 @@ data class YtDlpLineMetrics(
 )
 
 /**
- * Native yt-dlp + QuickJS (libqjs.so) + FFmpeg runtime bridge backed by io.github.junkfood02.youtubedl-android.
- * Thread-safe, lazy-initialized without background polling to preserve Zero-Idle-Drain battery behavior.
+ * Native yt-dlp (2026.11.24.232653 bundled + updatable) + QuickJS (libqjs.so) + FFmpeg + WebView BotGuard PO Token engine.
+ * Preserves Zero-Idle-Drain by initializing strictly on demand without background timers.
  */
 object YtDlpEngine {
 
+    const val BUNDLED_YTDLP_TAG = "2026.11.24.232653"
     const val SELECTOR_BEST_MP4 = "bv*+ba/b"
     const val SELECTOR_AUDIO_MP3 = "AUDIO_MP3"
     const val SELECTOR_AUDIO_M4A = "ba[ext=m4a]/ba/b"
+
+    private const val PREFS_YTDLP = "sanepo_ytdlp_prefs"
+    private const val KEY_BUNDLED_TAG = "bundled_tag"
+    private const val KEY_EFFECTIVE_VERSION = "effective_version"
 
     private val initLock = Any()
 
     @Volatile
     private var initialized = false
+
+    private val YOUTUBE_AUTH_COOKIE_KEYS = setOf(
+        "SID", "HSID", "SSID", "APISID", "SAPISID",
+        "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+        "LOGIN_INFO"
+    )
 
     private val YTDLP_PRIORITY_DOMAINS = setOf(
         "youtube.com", "youtu.be", "youtube-nocookie.com",
@@ -59,6 +70,14 @@ object YtDlpEngine {
         RegexOption.IGNORE_CASE
     )
 
+    private data class ExecutionStrategy(
+        val label: String,
+        val extractorArgs: String?,
+        val useRemoteEjs: Boolean,
+        val forceIpv4: Boolean,
+        val includeUnauthenticatedCookies: Boolean
+    )
+
     fun ensureInitialized(context: Context) {
         if (initialized) return
         synchronized(initLock) {
@@ -66,14 +85,57 @@ object YtDlpEngine {
             val appCtx = context.applicationContext
             YoutubeDL.getInstance().init(appCtx)
             FFmpeg.getInstance().init(appCtx)
+            syncBundledYtDlpIfNewer(appCtx)
             initialized = true
+        }
+    }
+
+    private fun syncBundledYtDlpIfNewer(appCtx: Context) {
+        runCatching {
+            val prefs = appCtx.getSharedPreferences(PREFS_YTDLP, Context.MODE_PRIVATE)
+            val storedTag = prefs.getString(KEY_BUNDLED_TAG, "").orEmpty()
+            val libVer = runCatching { YoutubeDL.getInstance().version(appCtx) }.getOrNull().orEmpty()
+            val alreadyUserUpdated = libVer.isNotBlank() &&
+                !libVer.startsWith("2025.") &&
+                libVer >= BUNDLED_YTDLP_TAG
+            if (storedTag == BUNDLED_YTDLP_TAG || alreadyUserUpdated) {
+                return
+            }
+
+            val ytdlpDir = File(appCtx.noBackupFilesDir, "youtubedl-android/yt-dlp").apply { mkdirs() }
+            val targetBin = File(ytdlpDir, "yt-dlp")
+            val tmpBin = File(ytdlpDir, "yt-dlp.tmp")
+            appCtx.assets.open("ytdlp_bundle").use { input ->
+                tmpBin.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+            if (tmpBin.length() > 512_000L) {
+                if (targetBin.exists()) targetBin.delete()
+                tmpBin.renameTo(targetBin)
+                prefs.edit()
+                    .putString(KEY_BUNDLED_TAG, BUNDLED_YTDLP_TAG)
+                    .putString(KEY_EFFECTIVE_VERSION, BUNDLED_YTDLP_TAG)
+                    .apply()
+            } else {
+                tmpBin.delete()
+            }
         }
     }
 
     fun getInstalledVersion(context: Context): String {
         return try {
             ensureInitialized(context)
-            YoutubeDL.getInstance().version(context.applicationContext).orEmpty().ifBlank { "Siap" }
+            val appCtx = context.applicationContext
+            val libVer = YoutubeDL.getInstance().version(appCtx).orEmpty()
+            val prefVer = appCtx.getSharedPreferences(PREFS_YTDLP, Context.MODE_PRIVATE)
+                .getString(KEY_EFFECTIVE_VERSION, "").orEmpty()
+            when {
+                libVer.isNotBlank() && !libVer.startsWith("2025.") && libVer >= BUNDLED_YTDLP_TAG -> libVer
+                prefVer.isNotBlank() -> prefVer
+                libVer.isNotBlank() -> libVer
+                else -> BUNDLED_YTDLP_TAG
+            }
         } catch (_: Throwable) {
             "Belum siap"
         }
@@ -88,7 +150,11 @@ object YtDlpEngine {
             YoutubeDL.UpdateChannel._STABLE
         }
         val status = YoutubeDL.getInstance().updateYoutubeDL(appCtx, channel)
-        val ver = YoutubeDL.getInstance().version(appCtx).orEmpty().ifBlank { "Terbaru" }
+        val ver = YoutubeDL.getInstance().version(appCtx).orEmpty().ifBlank { BUNDLED_YTDLP_TAG }
+        appCtx.getSharedPreferences(PREFS_YTDLP, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_EFFECTIVE_VERSION, ver)
+            .apply()
         return YtDlpUpdateResult(
             updated = (status == YoutubeDL.UpdateStatus.DONE),
             alreadyLatest = (status == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE),
@@ -103,7 +169,6 @@ object YtDlpEngine {
             val u = URL(clean)
             val host = u.host.lowercase(Locale.ROOT)
             if (DownloadUtils.hasDirectBinaryOrArchiveExtension(clean)) return false
-            // Raw googlevideo chunk URLs captured in WebView stay on direct HTTP unless page URL is used
             if (host.contains("googlevideo.com")) return false
             YTDLP_PRIORITY_DOMAINS.any { domain -> host == domain || host.endsWith(".$domain") }
         } catch (_: Throwable) {
@@ -111,8 +176,35 @@ object YtDlpEngine {
         }
     }
 
+    /** Upgrades captured raw CDN URLs (such as WebView googlevideo chunks) back to their source page for yt-dlp. */
+    fun resolveEffectiveYtDlpTarget(url: String, referer: String?): String? {
+        if (shouldRouteDirectToYtDlp(url)) return url
+        val host = runCatching { URL(url).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        val isEphemeralSocialCdn = host.contains("googlevideo.com") ||
+            host.contains("tiktokcdn") ||
+            host.contains("tiktokv.com") ||
+            host.contains("fbcdn.net") ||
+            host.contains("cdninstagram.com")
+        if (isEphemeralSocialCdn && !referer.isNullOrBlank() && shouldRouteDirectToYtDlp(referer)) {
+            return referer
+        }
+        return null
+    }
+
     fun buildFormatSelectorForMaxHeight(maxHeight: Int): String {
         return "bv*[height<=$maxHeight]+ba/b[height<=$maxHeight]/bv*+ba/b"
+    }
+
+    fun buildYouTubePoTokenExtractorArgs(tokens: YouTubePoTokens, videoId: String?): String {
+        val potEntries = mutableListOf(
+            "web.gvs+${tokens.streamingPoToken}",
+            "mweb.gvs+${tokens.streamingPoToken}"
+        )
+        if (!tokens.playerPoToken.isNullOrBlank() && !videoId.isNullOrBlank()) {
+            potEntries.add("web.player+${tokens.playerPoToken}")
+            potEntries.add("mweb.player+${tokens.playerPoToken}")
+        }
+        return "youtube:player_client=web,mweb,tv_samsung;po_token=${potEntries.joinToString(",")};visitor_data=${tokens.visitorData}"
     }
 
     fun probeUrlWithYtDlp(
@@ -124,66 +216,68 @@ object YtDlpEngine {
     ): UrlProbeResult {
         ensureInitialized(context)
         val cleanUrl = HttpConnectionHelper.normalizeRequestUrl(rawUrl)
-        val cookieFile = prepareTempCookieFile(context, "probe_${System.nanoTime()}", cleanUrl, referer, cookieHeader)
-        try {
-            val req = YoutubeDLRequest(cleanUrl).apply {
-                addOption("--no-playlist")
-                addOption("--no-mtime")
-                if (cookieFile != null) {
-                    addOption("--cookies", cookieFile.absolutePath)
-                }
-                if (!referer.isNullOrBlank() && referer != cleanUrl) {
-                    addOption("--referer", referer)
-                }
-                if (!userAgent.isNullOrBlank() && !shouldLetYtDlpChooseUserAgent(cleanUrl)) {
-                    addOption("--user-agent", userAgent)
-                }
-            }
-            val info = YoutubeDL.getInstance().getInfo(req)
-            val rawTitle = info.title.orEmpty().ifBlank { info.fulltitle.orEmpty() }
-            val safeTitle = DownloadUtils.sanitizeFileName(
-                rawTitle.ifBlank { SocialMediaExtractor.detectSocialPlatformName(cleanUrl) ?: "video_media" }
-            ).take(85)
-            val platform = SocialMediaExtractor.detectSocialPlatformName(cleanUrl)
-                ?: info.extractorKey?.takeIf { it.isNotBlank() }
-                ?: "yt-dlp"
+        val ytVideoId = SocialMediaExtractor.extractYoutubeVideoId(cleanUrl)
 
-            val streams = buildExtractedOptionsFromVideoInfo(
-                info = info,
-                safeTitle = safeTitle,
-                pageUrl = cleanUrl
+        val info = executeWithWaterfall(
+            context = context,
+            cleanUrl = cleanUrl,
+            ytVideoId = ytVideoId,
+            referer = referer,
+            cookieHeader = cookieHeader,
+            userAgent = userAgent
+        ) { strategy, cookieFile, cacheDir ->
+            val req = buildBaseRequest(
+                cleanUrl = cleanUrl,
+                cacheDir = cacheDir,
+                cookieFile = cookieFile,
+                referer = referer,
+                userAgent = userAgent,
+                strategy = strategy
             )
-            val best = streams.firstOrNull()
-                ?: ExtractedMediaStream(
-                    label = "$platform · Kualitas Terbaik (FFmpeg)",
-                    url = cleanUrl,
-                    fileName = "$safeTitle.mp4",
-                    mimeType = "video/mp4",
-                    totalBytes = estimateInfoSizeBytes(info),
-                    isHls = false,
-                    hasAudioTrack = true,
-                    referer = cleanUrl,
-                    useYtDlp = true,
-                    ytDlpFormatSelector = SELECTOR_BEST_MP4
-                )
-
-            return UrlProbeResult(
-                resolvedUrl = cleanUrl,
-                fileName = best.fileName,
-                mimeType = best.mimeType,
-                category = DownloadUtils.classifyCategory(best.fileName, best.mimeType),
-                totalBytes = best.totalBytes,
-                supportsResume = true,
-                isHlsStream = false,
-                isHtmlPage = true,
-                socialPlatform = platform,
-                extractedStreams = if (streams.isNotEmpty()) streams else listOf(best),
-                requiresBrowserFallback = false,
-                extractionNote = null
-            )
-        } finally {
-            cookieFile?.delete()
+            YoutubeDL.getInstance().getInfo(req)
         }
+
+        val rawTitle = info.title.orEmpty().ifBlank { info.fulltitle.orEmpty() }
+        val safeTitle = DownloadUtils.sanitizeFileName(
+            rawTitle.ifBlank { SocialMediaExtractor.detectSocialPlatformName(cleanUrl) ?: "video_media" }
+        ).take(85)
+        val platform = SocialMediaExtractor.detectSocialPlatformName(cleanUrl)
+            ?: info.extractorKey?.takeIf { it.isNotBlank() }
+            ?: "yt-dlp"
+
+        val streams = buildExtractedOptionsFromVideoInfo(
+            info = info,
+            safeTitle = safeTitle,
+            pageUrl = cleanUrl
+        )
+        val best = streams.firstOrNull()
+            ?: ExtractedMediaStream(
+                label = "$platform · Kualitas Terbaik (FFmpeg)",
+                url = cleanUrl,
+                fileName = "$safeTitle.mp4",
+                mimeType = "video/mp4",
+                totalBytes = estimateInfoSizeBytes(info),
+                isHls = false,
+                hasAudioTrack = true,
+                referer = cleanUrl,
+                useYtDlp = true,
+                ytDlpFormatSelector = SELECTOR_BEST_MP4
+            )
+
+        return UrlProbeResult(
+            resolvedUrl = cleanUrl,
+            fileName = best.fileName,
+            mimeType = best.mimeType,
+            category = DownloadUtils.classifyCategory(best.fileName, best.mimeType),
+            totalBytes = best.totalBytes,
+            supportsResume = true,
+            isHlsStream = false,
+            isHtmlPage = true,
+            socialPlatform = platform,
+            extractedStreams = if (streams.isNotEmpty()) streams else listOf(best),
+            requiresBrowserFallback = false,
+            extractionNote = null
+        )
     }
 
     fun executeDownload(
@@ -201,26 +295,31 @@ object YtDlpEngine {
         if (!workDir.exists()) workDir.mkdirs()
 
         val cleanUrl = HttpConnectionHelper.normalizeRequestUrl(url)
-        val cookieFile = prepareTempCookieFile(context, taskId, cleanUrl, referer, cookieHeader)
-        try {
-            val req = YoutubeDLRequest(cleanUrl).apply {
+        val ytVideoId = SocialMediaExtractor.extractYoutubeVideoId(cleanUrl)
+
+        return executeWithWaterfall(
+            context = context,
+            cleanUrl = cleanUrl,
+            ytVideoId = ytVideoId,
+            referer = referer,
+            cookieHeader = cookieHeader,
+            userAgent = userAgent,
+            isAttemptRetryCleanup = { cleanFailedPartFiles(workDir) }
+        ) { strategy, cookieFile, cacheDir ->
+            val req = buildBaseRequest(
+                cleanUrl = cleanUrl,
+                cacheDir = cacheDir,
+                cookieFile = cookieFile,
+                referer = referer,
+                userAgent = userAgent,
+                strategy = strategy
+            ).apply {
                 addOption("-o", "${workDir.absolutePath}/output.%(ext)s")
-                addOption("--no-playlist")
-                addOption("--no-mtime")
                 addOption("--continue")
                 addOption("--newline")
                 addOption("--retries", 5)
                 addOption("--fragment-retries", 8)
                 addOption("--concurrent-fragments", 4)
-                if (cookieFile != null) {
-                    addOption("--cookies", cookieFile.absolutePath)
-                }
-                if (!referer.isNullOrBlank() && referer != cleanUrl) {
-                    addOption("--referer", referer)
-                }
-                if (!userAgent.isNullOrBlank() && !shouldLetYtDlpChooseUserAgent(cleanUrl)) {
-                    addOption("--user-agent", userAgent)
-                }
 
                 when {
                     formatSelector == SELECTOR_AUDIO_MP3 -> {
@@ -247,10 +346,147 @@ object YtDlpEngine {
                 onProgress(parsed)
             }
 
-            return findCompletedOutputFile(workDir)
+            findCompletedOutputFile(workDir)
                 ?: throw IllegalStateException("yt-dlp selesai tetapi berkas keluaran tidak ditemukan")
-        } finally {
-            cookieFile?.delete()
+        }
+    }
+
+    private fun <T> executeWithWaterfall(
+        context: Context,
+        cleanUrl: String,
+        ytVideoId: String?,
+        referer: String?,
+        cookieHeader: String?,
+        userAgent: String?,
+        isAttemptRetryCleanup: (() -> Unit)? = null,
+        block: (ExecutionStrategy, File?, File) -> T
+    ): T {
+        val cacheDir = File(context.cacheDir, "ytdlp_cache").apply { mkdirs() }
+        val baseStrategies = mutableListOf(
+            ExecutionStrategy(
+                label = "standard",
+                extractorArgs = null,
+                useRemoteEjs = false,
+                forceIpv4 = false,
+                includeUnauthenticatedCookies = (ytVideoId == null)
+            )
+        )
+
+        var lastError: Throwable? = null
+        var idx = 0
+        while (idx < baseStrategies.size) {
+            val strategy = baseStrategies[idx]
+            val cookieFile = prepareTempCookieFile(
+                context = context,
+                key = "${strategy.label}_${System.nanoTime()}",
+                targetUrl = cleanUrl,
+                referer = referer,
+                explicitCookieHeader = cookieHeader,
+                requireYouTubeAuthCookies = !strategy.includeUnauthenticatedCookies
+            )
+            try {
+                return block(strategy, cookieFile, cacheDir)
+            } catch (t: Throwable) {
+                if (t is InterruptedException || t is YoutubeDL.CanceledException) {
+                    throw t
+                }
+                lastError = t
+                if (idx == 0 && isRecoverableExtractionError(t)) {
+                    // Build escalation strategies dynamically only after standard extraction hits 403/bot/challenge
+                    val poTokens = if (ytVideoId != null) {
+                        YouTubePoTokenProvider.mintTokens(context, ytVideoId)
+                    } else null
+
+                    if (poTokens != null) {
+                        baseStrategies.add(
+                            ExecutionStrategy(
+                                label = "potoken_web",
+                                extractorArgs = buildYouTubePoTokenExtractorArgs(poTokens, ytVideoId),
+                                useRemoteEjs = true,
+                                forceIpv4 = true,
+                                includeUnauthenticatedCookies = false
+                            )
+                        )
+                    }
+                    baseStrategies.add(
+                        ExecutionStrategy(
+                            label = "client_fallback",
+                            extractorArgs = if (ytVideoId != null) {
+                                "youtube:player_client=tv,android,web_safari,visionos"
+                            } else null,
+                            useRemoteEjs = true,
+                            forceIpv4 = true,
+                            includeUnauthenticatedCookies = true
+                        )
+                    )
+                }
+                isAttemptRetryCleanup?.invoke()
+            } finally {
+                cookieFile?.delete()
+            }
+            idx++
+        }
+        throw lastError ?: IllegalStateException("Ekstraksi yt-dlp gagal")
+    }
+
+    private fun buildBaseRequest(
+        cleanUrl: String,
+        cacheDir: File,
+        cookieFile: File?,
+        referer: String?,
+        userAgent: String?,
+        strategy: ExecutionStrategy
+    ): YoutubeDLRequest {
+        return YoutubeDLRequest(cleanUrl).apply {
+            addOption("--no-playlist")
+            addOption("--no-mtime")
+            addOption("--geo-bypass")
+            addOption("--cache-dir", cacheDir.absolutePath)
+            if (strategy.useRemoteEjs) {
+                addOption("--remote-components", "ejs:github")
+            }
+            if (strategy.forceIpv4) {
+                addOption("-4")
+            }
+            if (!strategy.extractorArgs.isNullOrBlank()) {
+                addOption("--extractor-args", strategy.extractorArgs)
+            }
+            if (cookieFile != null) {
+                addOption("--cookies", cookieFile.absolutePath)
+            }
+            if (!referer.isNullOrBlank() && referer != cleanUrl) {
+                addOption("--referer", referer)
+            }
+            if (!userAgent.isNullOrBlank() && !shouldLetYtDlpChooseUserAgent(cleanUrl)) {
+                addOption("--user-agent", userAgent)
+            }
+        }
+    }
+
+    private fun isRecoverableExtractionError(t: Throwable): Boolean {
+        val msg = t.message.orEmpty().lowercase(Locale.ROOT)
+        return msg.contains("403") ||
+            msg.contains("401") ||
+            msg.contains("429") ||
+            msg.contains("sign in") ||
+            msg.contains("bot") ||
+            msg.contains("unplayable") ||
+            msg.contains("challenge") ||
+            msg.contains("po token") ||
+            msg.contains("unable to") ||
+            msg.contains("http error") ||
+            msg.contains("forbidden")
+    }
+
+    private fun cleanFailedPartFiles(workDir: File) {
+        runCatching {
+            workDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.endsWith(".part", ignoreCase = true) || f.name.endsWith(".ytdl", ignoreCase = true))) {
+                    if (f.length() < 128 * 1024L) {
+                        f.delete()
+                    }
+                }
+            }
         }
     }
 
@@ -262,6 +498,20 @@ object YtDlpEngine {
     }
 
     fun processIdForTask(taskId: String): String = "sanepo_ytdlp_$taskId"
+
+    fun hasYouTubeAuthCookies(rawCookieHeader: String?): Boolean {
+        if (rawCookieHeader.isNullOrBlank()) return false
+        for (pair in rawCookieHeader.split(';')) {
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx <= 0) continue
+            val name = pair.substring(0, eqIdx).trim()
+            val value = pair.substring(eqIdx + 1).trim()
+            if (value.isNotEmpty() && name in YOUTUBE_AUTH_COOKIE_KEYS) {
+                return true
+            }
+        }
+        return false
+    }
 
     fun buildExtractedOptionsFromVideoInfo(
         info: VideoInfo,
@@ -436,20 +686,23 @@ object YtDlpEngine {
         key: String,
         targetUrl: String,
         referer: String?,
-        explicitCookieHeader: String?
+        explicitCookieHeader: String?,
+        requireYouTubeAuthCookies: Boolean
     ): File? {
         val sources = mutableListOf<Pair<String, String>>()
         if (!explicitCookieHeader.isNullOrBlank()) {
             sources.add(targetUrl to explicitCookieHeader)
         }
         val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+        val host = runCatching { URL(targetUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        val isYoutubeHost = host.contains("youtube.com") || host.contains("youtu.be")
+
         if (cm != null) {
             val lookupUrls = linkedSetOf(targetUrl)
             if (!referer.isNullOrBlank() && DownloadUtils.isHttpUrl(referer)) {
                 lookupUrls.add(referer)
             }
-            val host = runCatching { URL(targetUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
-            if (host.contains("youtube.com") || host.contains("youtu.be")) {
+            if (isYoutubeHost) {
                 lookupUrls.add("https://www.youtube.com/")
                 lookupUrls.add("https://accounts.google.com/")
             } else if (host.contains("instagram.com")) {
@@ -466,6 +719,13 @@ object YtDlpEngine {
                 }
             }
         }
+
+        if (sources.isEmpty()) return null
+        if (isYoutubeHost && requireYouTubeAuthCookies) {
+            val anyAuth = sources.any { (_, ck) -> hasYouTubeAuthCookies(ck) }
+            if (!anyAuth) return null
+        }
+
         val content = buildNetscapeCookiesText(sources)
         if (content.isBlank()) return null
 
