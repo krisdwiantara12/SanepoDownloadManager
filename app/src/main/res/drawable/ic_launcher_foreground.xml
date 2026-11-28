@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Segmented accelerator speed bars (4 parallel lanes) -->
+    <path
+        android:fillColor="#4FA3FF"
+        android:pathData="M28,28h10v6h-10zM42,28h14v6h-14zM60,28h8v6h-8zM72,28h8v6h-8z" />
+    <path
+        android:fillColor="#4ADE80"
+        android:pathData="M28,38h20v6h-20zM52,38h16v6h-16zM72,38h8v6h-8z" />
+    <!-- Dynamic downward transfer arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,46h12v18h10l-16,17 -16,-17h10z" />
+    <!-- Base tray -->
+    <path
+        android:fillColor="#4FA3FF"
+        android:pathData="M28,83h52v5h-52z" />
+</vector>

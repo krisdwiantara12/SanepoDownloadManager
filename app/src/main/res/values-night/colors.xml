@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Night Console Palette (OLED-friendly, WCAG AA verified >= 4.5:1) -->
+    <color name="bg_canvas">#0C1017</color>
+    <color name="bg_console">#141A24</color>
+    <color name="bg_keycap">#1D2533</color>
+    <color name="bg_well_live">#11281E</color>
+    <color name="bg_well_warn">#29200D</color>
+    <color name="bg_well_err">#2F1418</color>
+
+    <color name="stroke_instrument">#64748B</color>
+    <color name="stroke_subtle">#293345</color>
+
+    <color name="ink_primary">#F1F5F9</color>
+    <color name="ink_secondary">#A8B3C5</color>
+    <color name="accent_fill">#4FA3FF</color>
+    <color name="ink_on_accent">#08111E</color>
+    <color name="accent_ink">#6BB4FF</color>
+
+    <color name="status_live">#4ADE80</color>
+    <color name="status_warn">#FBBF24</color>
+    <color name="status_err">#F87171</color>
+</resources>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Daylight Workstation Palette (WCAG AA verified >= 4.5:1) -->
+    <color name="bg_canvas">#F3F5F8</color>
+    <color name="bg_console">#FFFFFF</color>
+    <color name="bg_keycap">#E7ECF2</color>
+    <color name="bg_well_live">#E5F5EB</color>
+    <color name="bg_well_warn">#FEF6E2</color>
+    <color name="bg_well_err">#FDECEC</color>
+
+    <color name="stroke_instrument">#5A6577</color>
+    <color name="stroke_subtle">#CBD3DF</color>
+
+    <color name="ink_primary">#111827</color>
+    <color name="ink_secondary">#475569</color>
+    <color name="accent_fill">#0B5ED7</color>
+    <color name="ink_on_accent">#FFFFFF</color>
+    <color name="accent_ink">#0B5ED7</color>
+
+    <color name="status_live">#15803D</color>
+    <color name="status_warn">#9A5B00</color>
+    <color name="status_err">#B91C1C</color>
+
+    <color name="launcher_bg">#141A24</color>
+</resources>

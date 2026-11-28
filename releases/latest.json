@@ -1,0 +1,12 @@
+{
+  "tagName": "v1.0.0",
+  "releaseName": "Sanepo Download Manager v1.0.0",
+  "body": "v1.0.0: Rilis perdana Sanepo Download Manager bergaya IDM PC untuk Android: mesin unduh multi-koneksi paralel 1-16 segmen (HTTP Range), jeda/lanjutkan akurat, pembaruan link kedaluwarsa tanpa ulang dari nol, penangkap media Browser internal (MP4/M3U8 HLS/APK/ZIP), pengunduh antrean Batch & terjadwal, mode Hanya Wi-Fi, batas kecepatan KB/s, verifikasi SHA-256, dan GitHub Auto-OTA.",
+  "publishedAt": "2026-11-28T15:58:00Z",
+  "htmlUrl": "https://github.com/krisdwiantara12/SanepoDownloadManager/releases",
+  "isPreRelease": false,
+  "apkAssetName": "SanepoDownloadManager-v1.0.0.apk",
+  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.0.0.apk",
+  "apkSizeBytes": 863529,
+  "expectedSha256": "0977390fcc7f72afee0509fb34682d9513d176dbc58c83a0ebafa10cbbbee3e5"
+}

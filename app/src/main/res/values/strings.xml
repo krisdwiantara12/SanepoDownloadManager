@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sanepo Download Manager</string>
+    <string name="tab_downloads">Unduhan</string>
+    <string name="tab_browser">Browser</string>
+    <string name="tab_categories">Kategori &amp; Aturan</string>
+    <string name="desc_theme">Ganti tema siang atau malam</string>
+    <string name="desc_about">Tentang aplikasi dan cek update</string>
+    <string name="desc_back">Kembali</string>
+    <string name="desc_add_url">Tambah URL unduhan baru</string>
+    <string name="desc_search_go">Buka alamat web</string>
+</resources>
