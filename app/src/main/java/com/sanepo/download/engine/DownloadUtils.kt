@@ -326,9 +326,18 @@ object DownloadUtils {
 
     fun sanitizeFileName(raw: String): String {
         val cleaned = raw.trim()
-            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl};#%]+"), "_")
             .replace(Regex("\\s+"), " ")
-        return cleaned.take(140).ifBlank { "unduhan.bin" }
+            .trim('.', ' ')
+        if (cleaned.isBlank()) return "unduhan.bin"
+        if (cleaned.length <= 110) return cleaned
+        val ext = cleaned.substringAfterLast('.', "")
+        return if (ext.isNotEmpty() && ext.length <= 12 && ext != cleaned) {
+            val maxBase = (110 - ext.length - 1).coerceAtLeast(16)
+            cleaned.substringBeforeLast('.').take(maxBase).trimEnd('.', ' ') + "." + ext
+        } else {
+            cleaned.take(110)
+        }
     }
 
     fun planSegments(totalBytes: Long, requestedConnections: Int, minChunkSize: Long = 262_144L): List<SegmentState> {

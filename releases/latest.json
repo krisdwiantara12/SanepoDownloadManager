@@ -1,12 +1,12 @@
 {
-  "tagName": "v1.3.0",
-  "releaseName": "Sanepo Download Manager v1.3.0",
-  "body": "v1.3.0: Perbaikan 10 bug penting (aturan R8/ProGuard JavascriptInterface WebView, indeks resume HLS akurat + 3x auto-retry per potongan, pengurutan prioritas stream video+audio, deteksi clipboard Android 10+ via onWindowFocusChanged, baca judul SPA real-time saat gulir Reels/Shorts/TikTok, hapus MediaStore content://, dan cek keutuhan file sebelum buka), serta 4 fitur baru bermanfaat (Cari & Urutkan Antrean, Mode Browser Desktop PC + Blokir Pop-up Iklan, Verifikasi Ganda MD5 + SHA-256 & Hapus Beserta File, serta Prioritaskan Antrean & Salin URL/Hash).",
-  "publishedAt": "2026-11-28T21:26:00Z",
+  "tagName": "v1.4.0",
+  "releaseName": "Sanepo Download Manager v1.4.0",
+  "body": "v1.4.0: Perbaikan total error HTTP 403 Forbidden, 416, 429, dan gagal probe YouTube maupun unduhan umum: penghapusan token User-Agent bot pemicu WAF Cloudflare/CDN, ekstraksi multi-klien YouTube Innertube (ANDROID_VR, IOS, ANDROID, TVHTML5) beserta praverifikasi HTTP 200/206, sinkronisasi CookieManager WebView langsung, probe GET sebelum HEAD untuk tautan bertanda tangan S3/Cloudflare R2, dekode otomatis gzip pada respon teks/M3U8, normalisasi spasi/kurung pada Location redirect, perlindungan parameter sparams bertanda tangan YouTube, batas koneksi ramah CDN + pemulihan otomatis ke aliran tunggal/perbarui tautan referer saat 403/416/429, dan pemendek nama file aman tanpa memutus ekstensi.",
+  "publishedAt": "2026-11-28T17:04:00Z",
   "htmlUrl": "https://github.com/krisdwiantara12/SanepoDownloadManager/releases",
   "isPreRelease": false,
-  "apkAssetName": "SanepoDownloadManager-v1.3.0.apk",
-  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.3.0.apk",
-  "apkSizeBytes": 932876,
-  "expectedSha256": "2bc96521455159c97eb9b249c54dd5a653105ea48e766d72266640566ce6ea2b"
+  "apkAssetName": "SanepoDownloadManager-v1.4.0.apk",
+  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.4.0.apk",
+  "apkSizeBytes": 943555,
+  "expectedSha256": "fe501b59680d60d993bf9a095437bf9f1b42b13d4e5a726855d6f386475c9dc9"
 }

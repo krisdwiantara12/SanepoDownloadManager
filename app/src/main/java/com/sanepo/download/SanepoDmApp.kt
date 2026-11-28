@@ -2,7 +2,9 @@ package com.sanepo.download
 
 import android.app.Application
 import android.content.Context
+import android.webkit.CookieManager
 import androidx.appcompat.app.AppCompatDelegate
+import com.sanepo.download.engine.HttpConnectionHelper
 
 class SanepoDmApp : Application() {
 
@@ -28,6 +30,9 @@ class SanepoDmApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        HttpConnectionHelper.cookieLookup = { url ->
+            runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        }
         AppCompatDelegate.setDefaultNightMode(
             if (isDarkModePreferred(this)) AppCompatDelegate.MODE_NIGHT_YES
             else AppCompatDelegate.MODE_NIGHT_NO

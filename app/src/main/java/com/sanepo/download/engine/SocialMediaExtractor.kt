@@ -16,11 +16,216 @@ data class SocialExtractResult(
     val note: String? = null
 )
 
+data class YoutubeClientProfile(
+    val clientName: String,
+    val clientVersion: String,
+    val clientHeaderId: String,
+    val userAgent: String,
+    val androidSdkVersion: Int? = null,
+    val deviceMake: String? = null,
+    val deviceModel: String? = null,
+    val osName: String = "Android",
+    val osVersion: String = "14"
+)
+
 /**
- * Direct client-side extractor & sniffer helper for YouTube, YT Shorts, Facebook Reels,
- * Instagram Reels, TikTok, X/Twitter, Threads, Reddit, Vimeo, and any HTML5/OpenGraph video or file page.
+ * Direct client-side extractor & sniffer helper for YouTube (multi-client Innertube + HTML),
+ * YT Shorts, Facebook Reels, Instagram Reels, TikTok, X/Twitter, Threads, Reddit, Vimeo, and HTML5 pages.
  */
 object SocialMediaExtractor {
+
+    val YOUTUBE_INNERTUBE_CLIENTS: List<YoutubeClientProfile> = listOf(
+        YoutubeClientProfile(
+            clientName = "ANDROID_VR",
+            clientVersion = "1.60.19",
+            clientHeaderId = "28",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            androidSdkVersion = 32,
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
+            osName = "Android",
+            osVersion = "12L"
+        ),
+        YoutubeClientProfile(
+            clientName = "IOS",
+            clientVersion = "19.45.4",
+            clientHeaderId = "5",
+            userAgent = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+            deviceMake = "Apple",
+            deviceModel = "iPhone16,2",
+            osName = "iPhone",
+            osVersion = "18.1.0.22B83"
+        ),
+        YoutubeClientProfile(
+            clientName = "ANDROID",
+            clientVersion = "19.44.38",
+            clientHeaderId = "3",
+            userAgent = "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
+            androidSdkVersion = 34,
+            deviceMake = "Google",
+            deviceModel = "Pixel 8",
+            osName = "Android",
+            osVersion = "14"
+        ),
+        YoutubeClientProfile(
+            clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            clientVersion = "2.0",
+            clientHeaderId = "85",
+            userAgent = HttpConnectionHelper.DESKTOP_USER_AGENT,
+            osName = "Windows",
+            osVersion = "10.0"
+        )
+    )
+
+    fun extractYoutubeVideoId(rawUrl: String): String? {
+        val clean = rawUrl.trim()
+        if (!DownloadUtils.isHttpUrl(clean)) return null
+        return try {
+            val u = URL(clean)
+            val host = u.host.lowercase(Locale.ROOT)
+            if (!host.contains("youtube.com") && !host.contains("youtu.be") && !host.contains("youtube-nocookie.com")) {
+                return null
+            }
+            if (host.contains("youtu.be")) {
+                val seg = u.path.trim('/').substringBefore('/')
+                if (seg.matches(Regex("[A-Za-z0-9_-]{11}"))) return seg
+            }
+            val query = u.query.orEmpty()
+            for (pair in query.split('&')) {
+                if (pair.startsWith("v=")) {
+                    val v = pair.substring(2).take(11)
+                    if (v.matches(Regex("[A-Za-z0-9_-]{11}"))) return v
+                }
+            }
+            val pathMatch = Regex("""^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})""").find(u.path.orEmpty())
+            pathMatch?.groupValues?.get(1)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun buildInnertubePlayerRequestBody(videoId: String, profile: YoutubeClientProfile): String {
+        val clientObj = JSONObject().apply {
+            put("clientName", profile.clientName)
+            put("clientVersion", profile.clientVersion)
+            put("hl", "id")
+            put("gl", "ID")
+            profile.androidSdkVersion?.let { put("androidSdkVersion", it) }
+            profile.deviceMake?.let { put("deviceMake", it) }
+            profile.deviceModel?.let { put("deviceModel", it) }
+            put("osName", profile.osName)
+            put("osVersion", profile.osVersion)
+        }
+        val contextObj = JSONObject().apply {
+            put("client", clientObj)
+            if (profile.clientName == "TVHTML5_SIMPLY_EMBEDDED_PLAYER") {
+                put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com/"))
+            }
+        }
+        return JSONObject().apply {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            put("context", contextObj)
+        }.toString()
+    }
+
+    fun extractYoutubeStreamsFromPlayerJson(
+        playerJsonText: String,
+        fallbackTitle: String,
+        clientUserAgent: String?,
+        pageReferer: String?
+    ): List<ExtractedMediaStream> {
+        val root = runCatching { JSONObject(playerJsonText) }.getOrNull() ?: return emptyList()
+        val playability = root.optJSONObject("playabilityStatus")
+        val playStatus = playability?.optString("status").orEmpty()
+        if (playStatus.equals("LOGIN_REQUIRED", ignoreCase = true) ||
+            playStatus.equals("ERROR", ignoreCase = true) ||
+            playStatus.equals("UNPLAYABLE", ignoreCase = true)
+        ) {
+            // Still check streamingData just in case formats exist, else bail cleanly
+            if (!root.has("streamingData")) return emptyList()
+        }
+
+        val details = root.optJSONObject("videoDetails")
+        val videoTitle = DownloadUtils.sanitizeFileName(
+            details?.optString("title").orEmpty().ifBlank { fallbackTitle }
+        ).take(70)
+
+        val streaming = root.optJSONObject("streamingData") ?: return emptyList()
+        val found = LinkedHashMap<String, ExtractedMediaStream>()
+
+        val hlsUrl = streaming.optString("hlsManifestUrl").trim()
+        if (DownloadUtils.isHttpUrl(hlsUrl)) {
+            found[hlsUrl] = ExtractedMediaStream(
+                label = "YouTube HLS Full Video+Audio (.m3u8)",
+                url = hlsUrl,
+                fileName = "$videoTitle.mp4",
+                mimeType = "application/vnd.apple.mpegurl",
+                totalBytes = -1L,
+                isHls = true,
+                hasAudioTrack = true,
+                userAgent = clientUserAgent,
+                referer = pageReferer
+            )
+        }
+
+        fun collectFormats(arr: JSONArray?, isAdaptive: Boolean) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val fmt = arr.optJSONObject(i) ?: continue
+                val directUrl = fmt.optString("url").trim()
+                if (!DownloadUtils.isHttpUrl(directUrl)) continue
+                val mimeFull = fmt.optString("mimeType", "video/mp4")
+                val mimeClean = mimeFull.substringBefore(';').trim()
+                val quality = fmt.optString("qualityLabel").ifBlank {
+                    fmt.optString("audioQuality").removePrefix("AUDIO_QUALITY_")
+                }
+                val clen = fmt.optString("contentLength").toLongOrNull() ?: fmt.optLong("contentLength", -1L)
+                val isAudio = mimeClean.startsWith("audio/")
+                val ext = when {
+                    mimeClean.contains("webm") -> "webm"
+                    isAudio -> "m4a"
+                    else -> "mp4"
+                }
+                val sizeSuffix = if (clen > 0L) " · ${DownloadUtils.formatBytes(clen)}" else ""
+                val kind = when {
+                    isAudio -> "Audio $quality"
+                    isAdaptive -> "$quality (Video-Only)"
+                    else -> "$quality (Video+Suara)"
+                }
+                found[directUrl] = ExtractedMediaStream(
+                    label = "YouTube · $kind$sizeSuffix",
+                    url = directUrl,
+                    fileName = "$videoTitle.$ext",
+                    mimeType = mimeClean,
+                    totalBytes = clen,
+                    isHls = false,
+                    hasAudioTrack = !isAdaptive || isAudio,
+                    userAgent = clientUserAgent,
+                    referer = pageReferer
+                )
+            }
+        }
+
+        collectFormats(streaming.optJSONArray("formats"), isAdaptive = false)
+        collectFormats(streaming.optJSONArray("adaptiveFormats"), isAdaptive = true)
+
+        return found.values.sortedWith(
+            compareByDescending<ExtractedMediaStream> { !it.isHls && it.hasAudioTrack && !it.mimeType.startsWith("audio/") }
+                .thenByDescending { it.isHls }
+                .thenByDescending { it.totalBytes }
+        )
+    }
+
+    fun isRateLimitedMediaCdnHost(rawUrl: String): Boolean {
+        val host = runCatching { URL(rawUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        return host.contains("googlevideo.com") ||
+            host.contains("tiktokcdn") ||
+            host.contains("tiktokv.com") ||
+            host.contains("fbcdn.net") ||
+            host.contains("cdninstagram.com")
+    }
 
     fun detectSocialPlatformName(rawUrl: String): String? {
         val host = runCatching { URL(rawUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
@@ -67,7 +272,7 @@ object SocialMediaExtractor {
 
         // 1. YouTube & YouTube Shorts CDN streams (googlevideo.com/videoplayback)
         if (host.contains("googlevideo.com") && cleanPath.contains("/videoplayback")) {
-            return buildYoutubeStreamItem(rawUrl, referer, cookieHeader, userAgent)
+            return buildYoutubeStreamItem(rawUrl, referer ?: "https://www.youtube.com/", cookieHeader, userAgent)
         }
 
         // 2. Facebook / Instagram CDN video URLs
@@ -183,12 +388,9 @@ object SocialMediaExtractor {
         val sparams = DownloadUtils.decodeUrlSafely(queryMap["sparams"].orEmpty())
             .split(',').map { it.trim() }.toSet()
 
-        // Strip client MSE byte-range chunk suffix ONLY when range is not cryptographically signed into sparams
-        val cleanUrl = if (!sparams.contains("range")) {
-            stripQueryParams(rawUrl, setOf("range", "rn", "rbuf", "ump", "srfvp"))
-        } else {
-            rawUrl
-        }
+        // Strip only unsigned chunking params (never remove keys included in signed sparams to prevent HTTP 403!)
+        val removableKeys = setOf("range", "rn", "rbuf", "ump", "srfvp").filter { !sparams.contains(it) }.toSet()
+        val cleanUrl = if (removableKeys.isNotEmpty()) stripQueryParams(rawUrl, removableKeys) else rawUrl
 
         val isAudio = mime.startsWith("audio/") || itag in setOf("139", "140", "141", "249", "250", "251")
         val isMuxed = itag in setOf("18", "22", "37", "38", "17", "36")
@@ -200,7 +402,7 @@ object SocialMediaExtractor {
         val labelTag = when {
             isAudio -> "YouTube Audio (${ext.uppercase(Locale.ROOT)})"
             isMuxed -> "YouTube Video+Audio (itag $itag)"
-            else -> "YouTube Video Track (itag $itag)"
+            else -> "YouTube Video-Only Track (itag $itag)"
         }
         val mimeOut = if (mime.isNotBlank()) mime else if (isAudio) "audio/mp4" else "video/mp4"
         val fileName = "youtube_${itag.ifBlank { "stream" }}_${(cleanUrl.hashCode() and 0xFFFF)}.$ext"
@@ -249,13 +451,14 @@ object SocialMediaExtractor {
                 fileName = nameCandidate,
                 mimeType = resolvedMime,
                 totalBytes = totalBytes,
-                isHls = isHls
+                isHls = isHls,
+                referer = pageUrl
             )
         }
 
         // 1. YouTube / Shorts JSON (`ytInitialPlayerResponse`)
         if (platform == "YouTube" || platform == "YouTube Shorts" || html.contains("ytInitialPlayerResponse")) {
-            extractYoutubePlayerStreams(html, baseTitle, found)
+            extractYoutubeHtmlPlayerStreams(html, pageUrl, baseTitle, found)
         }
 
         // 2. Facebook / Instagram embedded video keys
@@ -276,7 +479,6 @@ object SocialMediaExtractor {
             }
         }
 
-        // Instagram video_versions array
         val igVerRegex = Regex(""""video_versions"\s*:\s*\[\s*\{[^}]*"url"\s*:\s*"(https?:[^"]+)"""")
         for (m in igVerRegex.findAll(html)) {
             addStream("${platform ?: "Instagram"} · Video (MP4)", m.groupValues[1], "video/mp4")
@@ -334,7 +536,7 @@ object SocialMediaExtractor {
         }
 
         val streamsList = found.values.sortedWith(
-            compareByDescending<ExtractedMediaStream> { !it.isHls && it.hasAudioTrack }
+            compareByDescending<ExtractedMediaStream> { !it.isHls && it.hasAudioTrack && !it.mimeType.startsWith("audio/") }
                 .thenByDescending { it.isHls }
                 .thenByDescending { it.totalBytes }
         )
@@ -342,7 +544,7 @@ object SocialMediaExtractor {
         val note = when {
             streamsList.isNotEmpty() -> null
             platform != null ->
-                "$platform memuat video secara dinamis/butuh sesi peramban. Ketuk 'Tangkap di Browser' untuk memutar & menangkap videonya otomatis."
+                "$platform memuat video secara dinamis atau memerlukan sesi login pada jaringan ini. Ketuk 'Tangkap di Browser Internal' untuk memutar & menangkap videonya."
             else ->
                 "Tautan ini adalah halaman web HTML. Gunakan 'Tangkap di Browser' untuk membuka dan memindai semua link/file (.zip, video, dll)."
         }
@@ -355,72 +557,20 @@ object SocialMediaExtractor {
         )
     }
 
-    private fun extractYoutubePlayerStreams(
+    private fun extractYoutubeHtmlPlayerStreams(
         html: String,
+        pageUrl: String,
         baseTitle: String,
         found: LinkedHashMap<String, ExtractedMediaStream>
     ) {
         val marker = Regex("""ytInitialPlayerResponse\s*=\s*\{""").find(html) ?: return
         val jsonStart = marker.range.last
         val rawObj = extractBalancedJsonObject(html, jsonStart) ?: return
-        val root = runCatching { JSONObject(rawObj) }.getOrNull() ?: return
-        val details = root.optJSONObject("videoDetails")
-        val videoTitle = DownloadUtils.sanitizeFileName(
-            details?.optString("title").orEmpty().ifBlank { baseTitle }
-        ).take(70)
-
-        val streaming = root.optJSONObject("streamingData") ?: return
-        val hlsUrl = streaming.optString("hlsManifestUrl").trim()
-        if (DownloadUtils.isHttpUrl(hlsUrl)) {
-            found[hlsUrl] = ExtractedMediaStream(
-                label = "YouTube HLS Live/VOD (.m3u8)",
-                url = hlsUrl,
-                fileName = "$videoTitle.mp4",
-                mimeType = "application/vnd.apple.mpegurl",
-                totalBytes = -1L,
-                isHls = true
-            )
-        }
-
-        fun collectFormats(arr: JSONArray?, isAdaptive: Boolean) {
-            if (arr == null) return
-            for (i in 0 until arr.length()) {
-                val fmt = arr.optJSONObject(i) ?: continue
-                val directUrl = fmt.optString("url").trim()
-                if (!DownloadUtils.isHttpUrl(directUrl)) continue
-                val mimeFull = fmt.optString("mimeType", "video/mp4")
-                val mimeClean = mimeFull.substringBefore(';').trim()
-                val quality = fmt.optString("qualityLabel").ifBlank {
-                    fmt.optString("audioQuality").removePrefix("AUDIO_QUALITY_")
-                }
-                val clen = fmt.optString("contentLength").toLongOrNull() ?: -1L
-                val isAudio = mimeClean.startsWith("audio/")
-                val ext = when {
-                    mimeClean.contains("webm") -> "webm"
-                    isAudio -> "m4a"
-                    else -> "mp4"
-                }
-                val sizeSuffix = if (clen > 0L) " · ${DownloadUtils.formatBytes(clen)}" else ""
-                val kind = when {
-                    isAudio -> "Audio $quality"
-                    isAdaptive -> "$quality (Video Track)"
-                    else -> "$quality (Video+Audio)"
-                }
-                found[directUrl] = ExtractedMediaStream(
-                    label = "YouTube · $kind$sizeSuffix",
-                    url = directUrl,
-                    fileName = "$videoTitle.$ext",
-                    mimeType = mimeClean,
-                    totalBytes = clen,
-                    isHls = false,
-                    hasAudioTrack = !isAdaptive || isAudio
-                )
+        for (s in extractYoutubeStreamsFromPlayerJson(rawObj, baseTitle, HttpConnectionHelper.DEFAULT_USER_AGENT, pageUrl)) {
+            if (!found.containsKey(s.url)) {
+                found[s.url] = s
             }
         }
-
-        // Prioritize progressive Video+Audio muxed streams before video-only adaptive tracks
-        collectFormats(streaming.optJSONArray("formats"), isAdaptive = false)
-        collectFormats(streaming.optJSONArray("adaptiveFormats"), isAdaptive = true)
     }
 
     private fun extractBalancedJsonObject(text: String, openBraceIdx: Int): String? {

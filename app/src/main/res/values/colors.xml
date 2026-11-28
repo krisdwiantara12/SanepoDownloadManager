@@ -17,7 +17,7 @@
     <color name="ink_on_accent">#FFFFFF</color>
     <color name="accent_ink">#0B5ED7</color>
 
-    <color name="status_live">#15803D</color>
+    <color name="status_live">#146C34</color>
     <color name="status_warn">#9A5B00</color>
     <color name="status_err">#B91C1C</color>
 

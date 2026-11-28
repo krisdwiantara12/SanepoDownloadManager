@@ -137,7 +137,9 @@ data class ExtractedMediaStream(
     val mimeType: String,
     val totalBytes: Long = -1L,
     val isHls: Boolean = false,
-    val hasAudioTrack: Boolean = true
+    val hasAudioTrack: Boolean = true,
+    val userAgent: String? = null,
+    val referer: String? = null
 )
 
 data class UrlProbeResult(

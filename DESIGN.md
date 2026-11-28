@@ -22,7 +22,7 @@ Dial: ENERGY 2 / RHYTHM 2 / MOTION 1
   - Secondary Ink: `#475569`
   - Accent Fill: `#0B5ED7` with `#FFFFFF` Ink
   - Accent Ink on Light: `#0B5ED7`
-  - Live / Completed: `#15803D` (`#E5F5EB` well)
+  - Live / Completed: `#146C34` (`#E5F5EB` well)
   - Paused / Waiting: `#9A5B00` (`#FEF6E2` well)
   - Error / Expired Link: `#B91C1C` (`#FDECEC` well)
 - **Dark Mode (Night Console):**

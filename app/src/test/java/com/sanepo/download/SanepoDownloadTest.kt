@@ -359,4 +359,79 @@ class SanepoDownloadTest {
         val throttledMs = (System.nanoTime() - t1) / 1_000_000L
         assertTrue("Throttled limiter should sleep >= 350ms, took ${throttledMs}ms", throttledMs >= 350L)
     }
+
+    @Test
+    fun youtubeVideoIdInnertubePayloadAndStreamsWorkAccurately() {
+        assertEquals("dQw4w9WgXcQ", SocialMediaExtractor.extractYoutubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s"))
+        assertEquals("abcDEF_12-3", SocialMediaExtractor.extractYoutubeVideoId("https://youtube.com/shorts/abcDEF_12-3?feature=share"))
+        assertEquals("9bZkp7q19f0", SocialMediaExtractor.extractYoutubeVideoId("https://youtu.be/9bZkp7q19f0?si=xyz"))
+        assertNull(SocialMediaExtractor.extractYoutubeVideoId("https://example.com/watch?v=dQw4w9WgXcQ"))
+
+        val profile = SocialMediaExtractor.YOUTUBE_INNERTUBE_CLIENTS.first()
+        val bodyJson = SocialMediaExtractor.buildInnertubePlayerRequestBody("dQw4w9WgXcQ", profile)
+        assertTrue(bodyJson.contains("\"videoId\":\"dQw4w9WgXcQ\""))
+        assertTrue(bodyJson.contains(profile.clientName))
+
+        val playerJson = """
+            {
+              "playabilityStatus": {"status": "OK"},
+              "videoDetails": {"title": "Sample Video / Test #1"},
+              "streamingData": {
+                "formats": [
+                  {
+                    "itag": 18,
+                    "url": "https://rr1---sn-42u.googlevideo.com/videoplayback?itag=18&clen=123456",
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E\"",
+                    "qualityLabel": "360p",
+                    "contentLength": "123456"
+                  }
+                ],
+                "adaptiveFormats": [
+                  {
+                    "itag": 137,
+                    "url": "https://rr1---sn-42u.googlevideo.com/videoplayback?itag=137&clen=999999",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "qualityLabel": "1080p",
+                    "contentLength": "999999"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val streams = SocialMediaExtractor.extractYoutubeStreamsFromPlayerJson(
+            playerJsonText = playerJson,
+            fallbackTitle = "YouTube",
+            clientUserAgent = profile.userAgent,
+            pageReferer = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        )
+        assertEquals(2, streams.size)
+        assertTrue("Muxed stream should be ranked first", streams.first().hasAudioTrack)
+        assertEquals(profile.userAgent, streams.first().userAgent)
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", streams.first().referer)
+        assertFalse(streams.first().fileName.contains("#"))
+    }
+
+    @Test
+    fun httpUrlNormalizationOriginHeaderCdnThrottleAndFilenameSanitize() {
+        assertEquals(
+            "https://cdn.example.com/files/my%20archive%20%5B1%5D.zip",
+            HttpConnectionHelper.normalizeRequestUrl(" https://cdn.example.com/files/my archive [1].zip ")
+        )
+        assertEquals(
+            "https://sub.example.com:8443",
+            HttpConnectionHelper.deriveOriginHeader("https://sub.example.com:8443/path/file.mp4?x=1")
+        )
+        assertTrue(SocialMediaExtractor.isRateLimitedMediaCdnHost("https://rr3---sn-ogueln7e.googlevideo.com/videoplayback"))
+        assertTrue(SocialMediaExtractor.isRateLimitedMediaCdnHost("https://v16m-webapp.tiktokcdn-us.com/video.mp4"))
+        assertFalse(SocialMediaExtractor.isRateLimitedMediaCdnHost("https://releases.ubuntu.com/24.04/ubuntu.iso"))
+
+        val longName = "Very_Long_Release_Archive_Filename_".repeat(4) + ";#%.tar.gz"
+        val cleanLong = DownloadUtils.sanitizeFileName(longName)
+        assertTrue(cleanLong.length <= 110)
+        assertTrue(cleanLong.endsWith(".gz"))
+        assertFalse(cleanLong.contains(';'))
+        assertFalse(cleanLong.contains('#'))
+        assertFalse(cleanLong.contains('%'))
+    }
 }

@@ -1,19 +1,26 @@
 package com.sanepo.download.engine
 
 import android.os.Build
+import com.sanepo.download.model.DownloadCategory
 import com.sanepo.download.model.UrlProbeResult
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.zip.GZIPInputStream
 
 object HttpConnectionHelper {
 
+    // Standard browser UAs without custom app tokens that often trigger Cloudflare/WAF HTTP 403 blocks
     const val DEFAULT_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 SanepoDM/1.3"
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     const val DESKTOP_USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    /** Optional hook populated by SanepoDmApp to include WebView session/WAF cookies transparently. */
+    @Volatile
+    var cookieLookup: ((String) -> String?)? = null
 
     private val AD_OR_POPUP_HOSTS = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
@@ -27,6 +34,32 @@ object HttpConnectionHelper {
         return AD_OR_POPUP_HOSTS.any { host == it || host.endsWith(".$it") }
     }
 
+    /** Encodes raw spaces and unescaped URL characters common in CDN Location redirects. */
+    fun normalizeRequestUrl(rawUrl: String): String {
+        return rawUrl.trim()
+            .replace(" ", "%20")
+            .replace("\t", "")
+            .replace("[", "%5B")
+            .replace("]", "%5D")
+    }
+
+    fun deriveOriginHeader(refererOrUrl: String?): String? {
+        if (refererOrUrl.isNullOrBlank()) return null
+        return try {
+            val u = URL(refererOrUrl.trim())
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun openDecodedInputStream(conn: HttpURLConnection): InputStream {
+        val rawStream = conn.inputStream
+        val enc = conn.contentEncoding?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return if (enc == "gzip") GZIPInputStream(rawStream) else rawStream
+    }
+
     fun openWithRedirects(
         initialUrl: String,
         method: String = "GET",
@@ -34,41 +67,80 @@ object HttpConnectionHelper {
         referer: String? = null,
         cookieHeader: String? = null,
         userAgent: String? = null,
-        acceptHeader: String? = "*/*",
-        connectTimeoutMs: Int = 15_000,
-        readTimeoutMs: Int = 25_000,
-        maxRedirects: Int = 8
+        acceptHeader: String? = null,
+        acceptEncoding: String = "identity",
+        extraHeaders: Map<String, String> = emptyMap(),
+        postBodyUtf8: String? = null,
+        connectTimeoutMs: Int = 20_000,
+        readTimeoutMs: Int = 35_000,
+        maxRedirects: Int = 10
     ): Pair<HttpURLConnection, String> {
-        val originClean = initialUrl.trim()
+        val originClean = normalizeRequestUrl(initialUrl)
         var currentUrl = originClean
         var redirects = 0
         val redirectCookiesByRoot = HashMap<String, MutableList<String>>()
+        var currentMethod = method
+        var currentBody = postBodyUtf8
 
         while (true) {
-            val hostKey = runCatching { URL(currentUrl).host.lowercase() }.getOrDefault("")
+            val parsedCurrent = URL(currentUrl)
+            val hostKey = parsedCurrent.host.lowercase(Locale.ROOT)
             val collectedCookies = redirectCookiesByRoot[hostKey]?.joinToString("; ")
-            val effectiveCookie = buildString {
-                if (!cookieHeader.isNullOrBlank() && DownloadUtils.isSameOrSubdomain(originClean, currentUrl)) {
-                    append(cookieHeader.trim())
-                }
-                if (!collectedCookies.isNullOrBlank()) {
-                    if (isNotEmpty()) append("; ")
-                    append(collectedCookies)
-                }
-            }.ifBlank { null }
+            val liveWebCookies = runCatching { cookieLookup?.invoke(currentUrl) }.getOrNull()
+            val refererWebCookies = if (!referer.isNullOrBlank() && DownloadUtils.isSameOrSubdomain(referer, currentUrl)) {
+                runCatching { cookieLookup?.invoke(referer) }.getOrNull()
+            } else null
 
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = method
+            val mergedCookie = mergeCookies(
+                if (!cookieHeader.isNullOrBlank() && DownloadUtils.isSameOrSubdomain(originClean, currentUrl)) cookieHeader else null,
+                liveWebCookies,
+                refererWebCookies,
+                collectedCookies
+            )
+
+            val effectiveReferer = when {
+                !referer.isNullOrBlank() -> referer
+                hostKey.contains("googlevideo.com") -> "https://www.youtube.com/"
+                hostKey.contains("fbcdn.net") || hostKey.contains("fbsbx.com") -> "https://www.facebook.com/"
+                hostKey.contains("cdninstagram.com") -> "https://www.instagram.com/"
+                hostKey.contains("tiktokcdn") || hostKey.contains("tiktokv.com") -> "https://www.tiktok.com/"
+                else -> deriveOriginHeader(currentUrl)?.let { "$it/" }
+            }
+
+            val conn = (parsedCurrent.openConnection() as HttpURLConnection).apply {
+                requestMethod = currentMethod
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
                 useCaches = false
                 setRequestProperty("User-Agent", userAgent?.ifBlank { null } ?: DEFAULT_USER_AGENT)
-                setRequestProperty("Accept", acceptHeader ?: "*/*")
-                setRequestProperty("Accept-Encoding", "identity")
-                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
-                if (!effectiveCookie.isNullOrBlank()) setRequestProperty("Cookie", effectiveCookie)
-                if (!rangeHeader.isNullOrBlank()) setRequestProperty("Range", rangeHeader)
+                setRequestProperty(
+                    "Accept",
+                    acceptHeader ?: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                )
+                setRequestProperty("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
+                if (acceptEncoding.isNotBlank()) {
+                    setRequestProperty("Accept-Encoding", acceptEncoding)
+                }
+                if (!effectiveReferer.isNullOrBlank()) {
+                    setRequestProperty("Referer", effectiveReferer)
+                    deriveOriginHeader(effectiveReferer)?.let { orig ->
+                        if (extraHeaders["Origin"] == null && currentMethod == "POST") {
+                            setRequestProperty("Origin", orig)
+                        }
+                    }
+                }
+                if (!mergedCookie.isNullOrBlank()) setRequestProperty("Cookie", mergedCookie)
+                if (!rangeHeader.isNullOrBlank() && currentMethod == "GET") setRequestProperty("Range", rangeHeader)
+                for ((k, v) in extraHeaders) {
+                    setRequestProperty(k, v)
+                }
+                if (currentBody != null && currentMethod == "POST") {
+                    doOutput = true
+                    val bytes = currentBody.toByteArray(Charsets.UTF_8)
+                    setFixedLengthStreamingMode(bytes.size)
+                    outputStream.use { it.write(bytes) }
+                }
             }
             conn.connect()
 
@@ -95,12 +167,87 @@ object HttpConnectionHelper {
                 if (loc.isNullOrBlank() || redirects >= maxRedirects) {
                     throw IllegalStateException("Terlalu banyak pengalihan URL (HTTP $code)")
                 }
-                currentUrl = URL(URL(currentUrl), loc).toString()
+                val resolvedLoc = URL(parsedCurrent, normalizeRequestUrl(loc)).toString()
+                if (code == HttpURLConnection.HTTP_SEE_OTHER || code == HttpURLConnection.HTTP_MOVED_TEMP) {
+                    if (currentMethod == "POST") {
+                        currentMethod = "GET"
+                        currentBody = null
+                    }
+                }
+                currentUrl = resolvedLoc
                 redirects++
                 continue
             }
             return conn to currentUrl
         }
+    }
+
+    /**
+     * Opens a GET transfer with automatic 403/401/416 header-parity recovery (Origin/Referer, WebView cookies,
+     * Desktop UA / Mobile UA switching) before returning failure.
+     */
+    fun openResilientGet(
+        initialUrl: String,
+        rangeHeader: String?,
+        referer: String?,
+        cookieHeader: String?,
+        preferredUserAgent: String?
+    ): Triple<HttpURLConnection, String, String?> {
+        val urlHost = runCatching { URL(initialUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        val isYoutubeCdn = urlHost.contains("googlevideo.com")
+        val attemptList = mutableListOf<Triple<String?, String?, String?>>()
+
+        // 1. Primary attempt with caller-supplied headers/UA
+        attemptList.add(Triple(preferredUserAgent, referer, rangeHeader))
+
+        // If NOT a GoogleVideo stream whose UA is tied to its signed URL, try alternate WAF/CDN header profiles on 403
+        if (!isYoutubeCdn) {
+            val hostRef = deriveOriginHeader(initialUrl)?.let { "$it/" }
+            if (preferredUserAgent != DESKTOP_USER_AGENT) {
+                attemptList.add(Triple(DESKTOP_USER_AGENT, referer ?: hostRef, rangeHeader))
+            }
+            if (preferredUserAgent != DEFAULT_USER_AGENT) {
+                attemptList.add(Triple(DEFAULT_USER_AGENT, referer ?: hostRef, rangeHeader))
+            }
+            // Retry without Referer on strict anti-hotlink CDNs that reject foreign Referer headers
+            if (!referer.isNullOrBlank()) {
+                attemptList.add(Triple(preferredUserAgent ?: DESKTOP_USER_AGENT, null, rangeHeader))
+            }
+        } else {
+            // Try clean YouTube Referer + Origin if 403 occurred on googlevideo
+            attemptList.add(Triple(preferredUserAgent ?: DEFAULT_USER_AGENT, "https://www.youtube.com/", rangeHeader))
+        }
+
+        var lastConn: HttpURLConnection? = null
+        var lastUrl = initialUrl
+        var lastUa = preferredUserAgent
+
+        for ((idx, attempt) in attemptList.withIndex()) {
+            val (ua, ref, rng) = attempt
+            if (idx > 0) {
+                lastConn?.disconnect()
+            }
+            val (opened, finalUrl) = openWithRedirects(
+                initialUrl = initialUrl,
+                method = "GET",
+                rangeHeader = rng,
+                referer = ref,
+                cookieHeader = cookieHeader,
+                userAgent = ua
+            )
+            lastConn = opened
+            lastUrl = finalUrl
+            lastUa = ua
+            val code = opened.responseCode
+            if (code in 200..299 || code == 416) {
+                return Triple(opened, finalUrl, ua)
+            }
+            if (code != HttpURLConnection.HTTP_FORBIDDEN && code != HttpURLConnection.HTTP_UNAUTHORIZED) {
+                return Triple(opened, finalUrl, ua)
+            }
+        }
+
+        return Triple(lastConn!!, lastUrl, lastUa)
     }
 
     fun probeUrl(
@@ -109,48 +256,99 @@ object HttpConnectionHelper {
         cookieHeader: String? = null,
         userAgent: String? = null
     ): UrlProbeResult {
-        var resolvedUrl = rawUrl.trim()
+        val cleanUrl = normalizeRequestUrl(rawUrl)
+
+        // Direct YouTube / YouTube Shorts extraction via multi-client Innertube + verified URL check
+        val ytVideoId = SocialMediaExtractor.extractYoutubeVideoId(cleanUrl)
+        if (ytVideoId != null) {
+            val ytProbe = probeYoutubeVideo(cleanUrl, ytVideoId, referer, cookieHeader)
+            if (ytProbe != null) return ytProbe
+        }
+
+        var resolvedUrl = cleanUrl
         var contentDisposition: String? = null
         var contentType: String? = null
         var totalBytes = -1L
         var supportsResume = false
         var htmlSnippet: String? = null
+        var effectiveUa = userAgent
 
         var conn: HttpURLConnection? = null
         try {
-            val (opened, finalUrl) = openWithRedirects(
-                initialUrl = rawUrl,
-                method = "GET",
+            val (opened, finalUrl, usedUa) = openResilientGet(
+                initialUrl = cleanUrl,
                 rangeHeader = "bytes=0-0",
                 referer = referer,
                 cookieHeader = cookieHeader,
-                userAgent = userAgent,
-                readTimeoutMs = 15_000
+                preferredUserAgent = userAgent
             )
             conn = opened
             resolvedUrl = finalUrl
-            val code = conn.responseCode
+            effectiveUa = usedUa
+            var code = conn.responseCode
+
+            // If server rejected Range header (400/405/416/501) or S3 GET-with-Range failed, retry plain GET without Range
+            if (code == HttpURLConnection.HTTP_BAD_REQUEST ||
+                code == 405 ||
+                code == 416 ||
+                code == 501 ||
+                code == HttpURLConnection.HTTP_FORBIDDEN
+            ) {
+                conn.disconnect()
+                conn = null
+                val (plainConn, plainUrl, plainUa) = openResilientGet(
+                    initialUrl = cleanUrl,
+                    rangeHeader = null,
+                    referer = referer,
+                    cookieHeader = cookieHeader,
+                    preferredUserAgent = effectiveUa
+                )
+                conn = plainConn
+                resolvedUrl = plainUrl
+                effectiveUa = plainUa
+                code = conn.responseCode
+
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    conn = null
+                    val (headConn, headUrl) = openWithRedirects(
+                        initialUrl = cleanUrl,
+                        method = "HEAD",
+                        referer = referer,
+                        cookieHeader = cookieHeader,
+                        userAgent = effectiveUa
+                    )
+                    conn = headConn
+                    resolvedUrl = headUrl
+                    code = conn.responseCode
+                }
+            }
+
             contentDisposition = conn.getHeaderField("Content-Disposition")
             contentType = conn.contentType
             val rawMimeLower = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val isHtmlResponse = rawMimeLower.contains("text/html") || rawMimeLower.contains("application/xhtml+xml")
 
             if (isHtmlResponse && code in 200..299) {
-                // Server returned an HTML page (social video / share link / web page): fetch up to 512 KB via full GET to extract video streams
-                conn.disconnect()
-                conn = null
-                val (htmlConn, htmlUrl) = openWithRedirects(
-                    initialUrl = resolvedUrl,
-                    method = "GET",
-                    referer = referer,
-                    cookieHeader = cookieHeader,
-                    userAgent = userAgent,
-                    readTimeoutMs = 15_000
-                )
-                conn = htmlConn
-                resolvedUrl = htmlUrl
-                if (htmlConn.responseCode in 200..299) {
-                    htmlSnippet = readBoundedUtf8(htmlConn.inputStream, maxBytes = 512 * 1024)
+                if (conn.requestMethod == "HEAD" || !conn.getHeaderField("Content-Range").isNullOrBlank()) {
+                    conn.disconnect()
+                    conn = null
+                    val (htmlConn, htmlUrl) = openWithRedirects(
+                        initialUrl = resolvedUrl,
+                        method = "GET",
+                        referer = referer,
+                        cookieHeader = cookieHeader,
+                        userAgent = effectiveUa,
+                        acceptEncoding = "gzip, deflate",
+                        readTimeoutMs = 20_000
+                    )
+                    conn = htmlConn
+                    resolvedUrl = htmlUrl
+                    if (htmlConn.responseCode in 200..299) {
+                        htmlSnippet = readBoundedUtf8(openDecodedInputStream(htmlConn), maxBytes = 600 * 1024)
+                    }
+                } else {
+                    htmlSnippet = readBoundedUtf8(openDecodedInputStream(conn), maxBytes = 600 * 1024)
                 }
             } else if (code == HttpURLConnection.HTTP_PARTIAL) {
                 supportsResume = true
@@ -163,31 +361,8 @@ object HttpConnectionHelper {
                 supportsResume = ar?.contains("bytes", ignoreCase = true) == true
                 conn.disconnect()
                 conn = null
-            } else if (code == HttpURLConnection.HTTP_BAD_REQUEST ||
-                code == HttpURLConnection.HTTP_FORBIDDEN ||
-                code == HttpURLConnection.HTTP_UNAUTHORIZED ||
-                code == 405 ||
-                code == 416 ||
-                code == 501
-            ) {
-                conn.disconnect()
-                conn = null
-                val (headConn, headUrl) = openWithRedirects(
-                    initialUrl = rawUrl,
-                    method = "HEAD",
-                    referer = referer,
-                    cookieHeader = cookieHeader,
-                    userAgent = userAgent
-                )
-                conn = headConn
-                resolvedUrl = headUrl
-                if (headConn.responseCode in 200..299) {
-                    contentDisposition = headConn.getHeaderField("Content-Disposition")
-                    contentType = headConn.contentType
-                    totalBytes = contentLengthLongCompat(headConn)
-                    supportsResume = headConn.getHeaderField("Accept-Ranges")
-                        ?.contains("bytes", ignoreCase = true) == true
-                }
+            } else if (code >= 400) {
+                throw IllegalStateException("Server merespons HTTP $code")
             }
         } finally {
             conn?.disconnect()
@@ -201,17 +376,14 @@ object HttpConnectionHelper {
             val extracted = SocialMediaExtractor.extractFromHtml(resolvedUrl, htmlSnippet)
             val best = extracted.streams.firstOrNull()
             if (best != null && !best.isHls && best.totalBytes <= 0L) {
-                // Probe direct video/file URL for exact size & HTTP 206 multi-segment support
                 var streamConn: HttpURLConnection? = null
                 try {
-                    val (openedStream, finalStreamUrl) = openWithRedirects(
+                    val (openedStream, finalStreamUrl, streamUa) = openResilientGet(
                         initialUrl = best.url,
-                        method = "GET",
                         rangeHeader = "bytes=0-0",
-                        referer = resolvedUrl,
+                        referer = best.referer ?: resolvedUrl,
                         cookieHeader = cookieHeader,
-                        userAgent = userAgent,
-                        readTimeoutMs = 12_000
+                        preferredUserAgent = best.userAgent ?: effectiveUa
                     )
                     streamConn = openedStream
                     val sCode = openedStream.responseCode
@@ -228,7 +400,8 @@ object HttpConnectionHelper {
                         val updatedBest = best.copy(
                             url = finalStreamUrl,
                             totalBytes = size,
-                            mimeType = streamMime.ifBlank { best.mimeType }
+                            mimeType = streamMime.ifBlank { best.mimeType },
+                            userAgent = streamUa ?: best.userAgent
                         )
                         val updatedList = listOf(updatedBest) + extracted.streams.drop(1)
                         return UrlProbeResult(
@@ -256,7 +429,7 @@ object HttpConnectionHelper {
                 fileName = best?.fileName ?: DownloadUtils.resolveFileName(resolvedUrl, contentDisposition, rawMime),
                 mimeType = best?.mimeType ?: rawMime.ifBlank { "text/html" },
                 category = best?.let { DownloadUtils.classifyCategory(it.fileName, it.mimeType) }
-                    ?: com.sanepo.download.model.DownloadCategory.VIDEO,
+                    ?: DownloadCategory.VIDEO,
                 totalBytes = best?.totalBytes ?: -1L,
                 supportsResume = best != null,
                 isHlsStream = best?.isHls ?: false,
@@ -282,12 +455,13 @@ object HttpConnectionHelper {
                     method = "GET",
                     referer = referer,
                     cookieHeader = cookieHeader,
-                    userAgent = userAgent
+                    userAgent = effectiveUa,
+                    acceptEncoding = "gzip, deflate"
                 )
                 hlsConn = opened
                 resolvedUrl = finalHlsUrl
                 if (opened.responseCode in 200..299) {
-                    val playlistText = opened.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val playlistText = openDecodedInputStream(opened).bufferedReader(Charsets.UTF_8).use { it.readText() }
                     val parsed = HlsPlaylistParser.parse(resolvedUrl, playlistText)
                     if (parsed.isMasterPlaylist) {
                         variants = parsed.variants
@@ -311,6 +485,127 @@ object HttpConnectionHelper {
             isHtmlPage = isHtmlPage,
             socialPlatform = SocialMediaExtractor.detectSocialPlatformName(resolvedUrl)
         )
+    }
+
+    private fun probeYoutubeVideo(
+        rawUrl: String,
+        videoId: String,
+        referer: String?,
+        cookieHeader: String?
+    ): UrlProbeResult? {
+        val ytCookies = mergeCookies(
+            cookieHeader,
+            runCatching { cookieLookup?.invoke("https://www.youtube.com/watch?v=$videoId") }.getOrNull()
+        )
+        val platform = if (rawUrl.lowercase(Locale.ROOT).contains("/shorts/")) "YouTube Shorts" else "YouTube"
+        val canonicalWatchUrl = "https://www.youtube.com/watch?v=$videoId"
+
+        for (profile in SocialMediaExtractor.YOUTUBE_INNERTUBE_CLIENTS) {
+            var conn: HttpURLConnection? = null
+            try {
+                val payload = SocialMediaExtractor.buildInnertubePlayerRequestBody(videoId, profile)
+                val headers = buildMap {
+                    put("Content-Type", "application/json")
+                    put("X-YouTube-Client-Name", profile.clientHeaderId)
+                    put("X-YouTube-Client-Version", profile.clientVersion)
+                    put("Origin", "https://www.youtube.com")
+                }
+                val (opened, _) = openWithRedirects(
+                    initialUrl = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    method = "POST",
+                    referer = canonicalWatchUrl,
+                    cookieHeader = ytCookies,
+                    userAgent = profile.userAgent,
+                    acceptHeader = "application/json",
+                    acceptEncoding = "gzip, deflate",
+                    extraHeaders = headers,
+                    postBodyUtf8 = payload,
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 20_000
+                )
+                conn = opened
+                if (opened.responseCode !in 200..299) continue
+                val jsonText = readBoundedUtf8(openDecodedInputStream(opened), maxBytes = 650 * 1024)
+                val candidateStreams = SocialMediaExtractor.extractYoutubeStreamsFromPlayerJson(
+                    playerJsonText = jsonText,
+                    fallbackTitle = platform,
+                    clientUserAgent = profile.userAgent,
+                    pageReferer = canonicalWatchUrl
+                )
+                if (candidateStreams.isEmpty()) continue
+
+                // Pre-flight verify candidate streams to confirm 200/206 (eliminates returning a 403 stream!)
+                val verifiedStreams = candidateStreams.filter { st ->
+                    verifyStreamAccessible(st.url, st.referer ?: canonicalWatchUrl, ytCookies, st.userAgent ?: profile.userAgent)
+                }
+                if (verifiedStreams.isNotEmpty()) {
+                    val best = verifiedStreams.first()
+                    return UrlProbeResult(
+                        resolvedUrl = best.url,
+                        fileName = best.fileName,
+                        mimeType = best.mimeType,
+                        category = DownloadUtils.classifyCategory(best.fileName, best.mimeType),
+                        totalBytes = best.totalBytes,
+                        supportsResume = !best.isHls,
+                        isHlsStream = best.isHls,
+                        isHtmlPage = true,
+                        socialPlatform = platform,
+                        extractedStreams = verifiedStreams,
+                        requiresBrowserFallback = false,
+                        extractionNote = null
+                    )
+                }
+            } catch (_: Throwable) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    /** Verifies a candidate media URL responds 200 or 206 with the given UA/Referer instead of HTTP 403. */
+    private fun verifyStreamAccessible(
+        streamUrl: String,
+        referer: String?,
+        cookieHeader: String?,
+        userAgent: String?
+    ): Boolean {
+        var c: HttpURLConnection? = null
+        return try {
+            val rangeHdr = if (streamUrl.contains(".m3u8", ignoreCase = true)) null else "bytes=0-127"
+            val (opened, _) = openWithRedirects(
+                initialUrl = streamUrl,
+                method = "GET",
+                rangeHeader = rangeHdr,
+                referer = referer,
+                cookieHeader = cookieHeader,
+                userAgent = userAgent,
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 10_000
+            )
+            c = opened
+            opened.responseCode in 200..299
+        } catch (_: Throwable) {
+            false
+        } finally {
+            c?.disconnect()
+        }
+    }
+
+    private fun mergeCookies(vararg parts: String?): String? {
+        val seen = LinkedHashMap<String, String>()
+        for (part in parts) {
+            if (part.isNullOrBlank()) continue
+            for (token in part.split(';')) {
+                val trimmed = token.trim()
+                if (trimmed.isEmpty() || !trimmed.contains('=')) continue
+                val key = trimmed.substringBefore('=').trim()
+                if (key.isNotEmpty() && !seen.containsKey(key)) {
+                    seen[key] = trimmed
+                }
+            }
+        }
+        return if (seen.isEmpty()) null else seen.values.joinToString("; ")
     }
 
     fun readBoundedUtf8(input: InputStream, maxBytes: Int = 512 * 1024): String {

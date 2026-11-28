@@ -1019,28 +1019,6 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         dialogRef = dialog
 
         dialog.setOnShowListener {
-            val commitEnqueue: (String, String, Long, String, Boolean, Boolean, Boolean) -> Unit =
-                { finalUrl, chosenName, bytesTotal, mime, canResume, isHls, startNow ->
-                    DownloadStore.createNewTask(
-                        context = this,
-                        url = finalUrl,
-                        fileName = chosenName,
-                        totalBytes = bytesTotal,
-                        mimeType = mime,
-                        supportsResume = canResume,
-                        isHlsStream = isHls,
-                        connections = chosenSegments,
-                        referer = referer ?: if (lastProbeResult?.isHtmlPage == true) etUrl.text?.toString()?.trim() else null,
-                        cookieHeader = cookieHeader,
-                        userAgent = userAgent,
-                        scheduledAtMs = if (startNow) scheduledStartMs else null,
-                        startImmediately = startNow
-                    )
-                    DownloadService.wakeupIfNeeded(this)
-                    selectTab(Tab.DOWNLOADS)
-                    dialog.dismiss()
-                }
-
             val dispatchAdd: (startImmediately: Boolean) -> Unit = dispatchAdd@{ startNow ->
                 var finalUrl = etUrl.text?.toString()?.trim().orEmpty()
                 if (!DownloadUtils.isHttpUrl(finalUrl)) {
@@ -1062,6 +1040,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     var chosenResume = probe?.supportsResume ?: false
                     var chosenHls = probe?.isHlsStream ?: DownloadUtils.isHlsUrlOrMime(finalUrl, null)
                     var defaultName = probe?.fileName ?: DownloadUtils.resolveFileName(finalUrl, null, null)
+                    var chosenUa = userAgent
+                    var chosenReferer = referer ?: if (probe?.isHtmlPage == true) finalUrl else null
 
                     if (probe != null && probe.extractedStreams.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
                         val selIdx = spinnerVariants.selectedItemPosition
@@ -1070,8 +1050,10 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                         chosenMime = picked.mimeType
                         chosenSize = picked.totalBytes
                         chosenHls = picked.isHls
-                        chosenResume = true
+                        chosenResume = !picked.isHls
                         defaultName = picked.fileName
+                        chosenUa = picked.userAgent ?: chosenUa
+                        chosenReferer = picked.referer ?: chosenReferer
                     } else if (probe != null && probe.hlsVariants.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
                         val selIdx = spinnerVariants.selectedItemPosition
                         if (selIdx in probe.hlsVariants.indices) {
@@ -1097,12 +1079,46 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                                 dialog.dismiss()
                             }
                             .setNeutralButton("Unduh Salinan Baru") { _, _ ->
-                                commitEnqueue(finalUrl, chosenName, chosenSize, chosenMime, chosenResume, chosenHls, startNow)
+                                DownloadStore.createNewTask(
+                                    context = this,
+                                    url = finalUrl,
+                                    fileName = chosenName,
+                                    totalBytes = chosenSize,
+                                    mimeType = chosenMime,
+                                    supportsResume = chosenResume,
+                                    isHlsStream = chosenHls,
+                                    connections = chosenSegments,
+                                    referer = chosenReferer,
+                                    cookieHeader = cookieHeader,
+                                    userAgent = chosenUa,
+                                    scheduledAtMs = if (startNow) scheduledStartMs else null,
+                                    startImmediately = startNow
+                                )
+                                DownloadService.wakeupIfNeeded(this)
+                                selectTab(Tab.DOWNLOADS)
+                                dialog.dismiss()
                             }
                             .setNegativeButton("Batal", null)
                             .show()
                     } else {
-                        commitEnqueue(finalUrl, chosenName, chosenSize, chosenMime, chosenResume, chosenHls, startNow)
+                        DownloadStore.createNewTask(
+                            context = this,
+                            url = finalUrl,
+                            fileName = chosenName,
+                            totalBytes = chosenSize,
+                            mimeType = chosenMime,
+                            supportsResume = chosenResume,
+                            isHlsStream = chosenHls,
+                            connections = chosenSegments,
+                            referer = chosenReferer,
+                            cookieHeader = cookieHeader,
+                            userAgent = chosenUa,
+                            scheduledAtMs = if (startNow) scheduledStartMs else null,
+                            startImmediately = startNow
+                        )
+                        DownloadService.wakeupIfNeeded(this)
+                        selectTab(Tab.DOWNLOADS)
+                        dialog.dismiss()
                     }
                 }
             }

@@ -34,6 +34,7 @@ class DownloadWorkerRunner(
 ) {
     private class InsufficientStorageException(msg: String) : IllegalStateException(msg)
     private class TransientHttpException(val httpCode: Int, msg: String) : RuntimeException(msg)
+    private class HttpStatusRejectionException(val httpCode: Int, msg: String) : IllegalStateException(msg)
 
     private class LiveSegmentSlot(
         val index: Int,
@@ -202,7 +203,7 @@ class DownloadWorkerRunner(
     }
 
     private fun isTransientNetworkError(t: Throwable): Boolean {
-        if (t is InsufficientStorageException) return false
+        if (t is InsufficientStorageException || t is HttpStatusRejectionException) return false
         if (t is TransientHttpException) return true
         var cur: Throwable? = t
         while (cur != null) {
@@ -238,13 +239,18 @@ class DownloadWorkerRunner(
                             ?: "Tautan mengarah ke halaman web (${probe.socialPlatform ?: "HTML"}), bukan file langsung. Buka di Browser internal untuk menangkap video/file."
                     )
                 }
-                val conns = if (probe.supportsResume && probe.totalBytes > 0L) task.requestedConnections else 1
+                var conns = if (probe.supportsResume && probe.totalBytes > 0L) task.requestedConnections else 1
+                if (conns > 3 && SocialMediaExtractor.isRateLimitedMediaCdnHost(probe.resolvedUrl)) {
+                    conns = 3
+                }
                 val plannedSegments = DownloadUtils.planSegments(probe.totalBytes, conns)
                 val shouldAdoptProbedName = task.fileName.startsWith("unduhan_") ||
                     task.fileName.startsWith("file_") ||
                     !task.fileName.contains('.')
                 val resolvedName = if (shouldAdoptProbedName && probe.fileName.isNotBlank()) probe.fileName else task.fileName
                 val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(resolvedName, probe.mimeType)
+                val matchedStream = probe.extractedStreams.firstOrNull { it.url == probe.resolvedUrl }
+                    ?: probe.extractedStreams.firstOrNull()
                 task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                     copy(
                         url = probe.resolvedUrl,
@@ -254,6 +260,8 @@ class DownloadWorkerRunner(
                         totalBytes = probe.totalBytes,
                         supportsResume = probe.supportsResume,
                         isHlsStream = probe.isHlsStream,
+                        userAgent = matchedStream?.userAgent ?: userAgent,
+                        referer = matchedStream?.referer ?: referer,
                         segments = plannedSegments,
                         status = DownloadStatus.DOWNLOADING,
                         errorMessage = null
@@ -264,7 +272,10 @@ class DownloadWorkerRunner(
                     return
                 }
             } else {
-                val conns = if (task.supportsResume && task.totalBytes > 0L) task.requestedConnections else 1
+                var conns = if (task.supportsResume && task.totalBytes > 0L) task.requestedConnections else 1
+                if (conns > 3 && SocialMediaExtractor.isRateLimitedMediaCdnHost(task.url)) {
+                    conns = 3
+                }
                 val segs = DownloadUtils.planSegments(task.totalBytes, conns)
                 task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                     copy(segments = segs, status = DownloadStatus.DOWNLOADING, errorMessage = null)
@@ -289,7 +300,53 @@ class DownloadWorkerRunner(
         if (!task.supportsResume || task.totalBytes <= 0L || segList.size <= 1) {
             runSingleStreamTransfer(task, partFile)
         } else {
-            runMultiSegmentTransfer(task, segList, partFile)
+            try {
+                runMultiSegmentTransfer(task, segList, partFile)
+            } catch (t: Throwable) {
+                val httpCode = when (t) {
+                    is HttpStatusRejectionException -> t.httpCode
+                    is TransientHttpException -> t.httpCode
+                    else -> -1
+                }
+                val canDowngrade = !pausedByUser.get() &&
+                    (httpCode == HttpURLConnection.HTTP_FORBIDDEN ||
+                        httpCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
+                        httpCode == 416 ||
+                        httpCode == 429)
+                if (!canDowngrade) throw t
+
+                // Clear sibling abort flag triggered by runMultiSegmentTransfer before clean 1-stream fallback
+                cancelled.set(false)
+                try {
+                    Thread.sleep(350L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                val refreshed = tryRefreshTaskFromReferer(task) ?: task
+                if (partFile.exists()) {
+                    partFile.delete()
+                }
+                val keepResumeOnSingle = (httpCode != 416 && refreshed.supportsResume && refreshed.totalBytes > 0L)
+                val fallbackSegs = DownloadUtils.planSegments(refreshed.totalBytes, 1)
+                val downgraded = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                    copy(
+                        url = refreshed.url,
+                        totalBytes = refreshed.totalBytes,
+                        downloadedBytes = 0L,
+                        requestedConnections = 1,
+                        supportsResume = keepResumeOnSingle,
+                        userAgent = refreshed.userAgent,
+                        referer = refreshed.referer,
+                        segments = fallbackSegs,
+                        errorMessage = null
+                    )
+                } ?: return
+                if (downgraded.isHlsStream) {
+                    runHlsDownload(downgraded, partFile)
+                    return
+                }
+                runSingleStreamTransfer(downgraded, partFile)
+            }
         }
 
         if (cancelled.get()) {
@@ -309,124 +366,201 @@ class DownloadWorkerRunner(
         finalizeAndPublish(task, partFile)
     }
 
-    private fun runSingleStreamTransfer(task: DownloadTask, partFile: File) {
-        val existingLen = if (task.supportsResume && partFile.exists()) partFile.length() else 0L
-        val rangeReq = if (task.supportsResume && existingLen > 0L) "bytes=$existingLen-" else null
-        var conn: HttpURLConnection? = null
-        try {
-            val (opened, _) = HttpConnectionHelper.openWithRedirects(
-                initialUrl = task.url,
-                method = "GET",
-                rangeHeader = rangeReq,
-                referer = task.referer,
+    private fun tryRefreshTaskFromReferer(task: DownloadTask): DownloadTask? {
+        val refUrl = task.referer?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
+        return runCatching {
+            val probe = HttpConnectionHelper.probeUrl(
+                rawUrl = refUrl,
+                referer = refUrl,
                 cookieHeader = task.cookieHeader,
-                userAgent = task.userAgent
+                userAgent = null
             )
-            conn = opened
-            val code = conn.responseCode
-            if (code == 408 || code == 429 || code in 500..504) {
-                throw TransientHttpException(code, "Server sedang sibuk (HTTP $code)")
-            }
-            if (code !in 200..299) {
-                throw IllegalStateException("Server menolak unduhan (HTTP $code)")
-            }
-            val respMime = conn.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-            val explicitHtmlWanted = task.fileName.lowercase().let { it.endsWith(".html") || it.endsWith(".htm") }
-            if ((respMime.contains("text/html") || respMime.contains("application/xhtml")) && !explicitHtmlWanted) {
-                throw IllegalStateException(
-                    "Server mengirim halaman HTML alih-alih berkas. Gunakan 'Perbarui Link' atau tangkap ulang dari Browser."
+            if (probe.isHtmlPage && probe.extractedStreams.isEmpty()) return null
+            val candidate = probe.extractedStreams.firstOrNull {
+                !it.isHls && it.mimeType.equals(task.mimeType, ignoreCase = true)
+            } ?: probe.extractedStreams.firstOrNull { !it.isHls }
+                ?: probe.extractedStreams.firstOrNull()
+            val newUrl = candidate?.url ?: probe.resolvedUrl
+            val newTotal = candidate?.totalBytes?.takeIf { it > 0L } ?: probe.totalBytes
+            val newUa = candidate?.userAgent ?: task.userAgent
+            val newRef = candidate?.referer ?: task.referer
+            val isHls = candidate?.isHls ?: probe.isHlsStream
+            DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
+                copy(
+                    url = newUrl,
+                    totalBytes = if (newTotal > 0L) newTotal else totalBytes,
+                    userAgent = newUa,
+                    referer = newRef,
+                    isHlsStream = isHls
                 )
             }
-            val append = (code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L)
-            val totalLen = if (append) {
-                val remoteTotal = HttpConnectionHelper.parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
-                if (task.totalBytes > 0L && remoteTotal != null && remoteTotal != task.totalBytes) {
-                    throw IllegalStateException(
-                        "Ukuran file di tautan baru (${DownloadUtils.formatBytes(remoteTotal)}) tidak cocok dengan file lama (${DownloadUtils.formatBytes(task.totalBytes)})."
-                    )
+        }.getOrNull()
+    }
+
+    private fun runSingleStreamTransfer(initialTask: DownloadTask, partFile: File) {
+        var task = initialTask
+        var allow416Reset = true
+        var allowRefererRefresh = true
+
+        while (!cancelled.get()) {
+            val existingLen = if (task.supportsResume && partFile.exists()) partFile.length() else 0L
+            val rangeReq = if (task.supportsResume && existingLen > 0L) "bytes=$existingLen-" else null
+            var conn: HttpURLConnection? = null
+            try {
+                val (opened, finalUrl, usedUa) = HttpConnectionHelper.openResilientGet(
+                    initialUrl = task.url,
+                    rangeHeader = rangeReq,
+                    referer = task.referer,
+                    cookieHeader = task.cookieHeader,
+                    preferredUserAgent = task.userAgent
+                )
+                conn = opened
+                if (!usedUa.isNullOrBlank() && usedUa != task.userAgent) {
+                    task = DownloadStore.mutateTask(taskId, saveToDisk = false, forceUi = false) {
+                        copy(userAgent = usedUa, url = finalUrl.ifBlank { url })
+                    } ?: task.copy(userAgent = usedUa)
                 }
-                remoteTotal ?: task.totalBytes
-            } else {
-                val cl = HttpConnectionHelper.contentLengthLongCompat(conn)
-                if (cl > 0L) cl else task.totalBytes
-            }
-
-            if (totalLen > 0L) {
-                val needed = (totalLen - (if (append) existingLen else 0L)).coerceAtLeast(0L)
-                if (!StorageExportHelper.hasEnoughDiskSpace(context, needed)) {
-                    throw InsufficientStorageException(
-                        "Penyimpanan tidak cukup. Butuh ${DownloadUtils.formatBytes(needed)} ruang kosong."
-                    )
-                }
-            }
-
-            var written = if (append) existingLen else 0L
-            var lastTickMs = System.currentTimeMillis()
-            var bytesInTick = 0L
-
-            RandomAccessFile(partFile, "rw").use { raf ->
-                if (!append) raf.setLength(0L)
-                raf.seek(written)
-                val buf = ByteArray(32 * 1024)
-                conn.inputStream.use { input ->
-                    while (!cancelled.get()) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n == 0) continue
-                        speedLimiter.consume(n)
-                        raf.write(buf, 0, n)
-                        written += n
-                        bytesInTick += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastTickMs >= 320L) {
-                            val dtSec = maxOf(0.1, (now - lastTickMs) / 1000.0)
-                            val speed = (bytesInTick / dtSec).toLong()
-                            val eta = if (totalLen > written && speed > 0L) (totalLen - written) / speed else -1L
-                            lastTickMs = now
-                            bytesInTick = 0L
-                            val snapWritten = written
-                            val singleSeg = listOf(
-                                SegmentState(
-                                    index = 0,
-                                    startByte = 0L,
-                                    endByte = maxOf(totalLen - 1L, snapWritten - 1L),
-                                    downloadedBytes = snapWritten,
-                                    active = true
-                                )
+                val code = conn.responseCode
+                if (code == 416 && existingLen > 0L) {
+                    val remoteTotal = HttpConnectionHelper.parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+                    if (remoteTotal != null && remoteTotal > 0L && existingLen >= remoteTotal) {
+                        DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                            copy(
+                                totalBytes = existingLen,
+                                downloadedBytes = existingLen,
+                                retryCount = 0,
+                                segments = listOf(SegmentState(0, 0L, maxOf(0L, existingLen - 1L), existingLen, active = false))
                             )
-                            DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
-                                copy(
-                                    totalBytes = totalLen,
-                                    downloadedBytes = snapWritten,
-                                    speedBytesPerSec = speed,
-                                    etaSeconds = eta,
-                                    retryCount = 0,
-                                    activeConnections = 1,
-                                    segments = singleSeg
+                        }
+                        return
+                    }
+                    if (allow416Reset) {
+                        allow416Reset = false
+                        partFile.delete()
+                        task = task.copy(supportsResume = false, downloadedBytes = 0L)
+                        continue
+                    }
+                }
+                if ((code == HttpURLConnection.HTTP_FORBIDDEN || code == HttpURLConnection.HTTP_UNAUTHORIZED) && allowRefererRefresh) {
+                    allowRefererRefresh = false
+                    val refreshed = tryRefreshTaskFromReferer(task)
+                    if (refreshed != null && refreshed.url != task.url) {
+                        val sizeMatches = refreshed.totalBytes > 0L && task.totalBytes > 0L && refreshed.totalBytes == task.totalBytes
+                        if (!sizeMatches && partFile.exists()) {
+                            partFile.delete()
+                        }
+                        task = refreshed
+                        continue
+                    }
+                }
+                if (code == 408 || code == 429 || code in 500..504) {
+                    throw TransientHttpException(code, "Server sedang sibuk (HTTP $code)")
+                }
+                if (code == HttpURLConnection.HTTP_FORBIDDEN || code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    throw HttpStatusRejectionException(code, "Server menolak unduhan (HTTP $code)")
+                }
+                if (code !in 200..299) {
+                    throw IllegalStateException("Server menolak unduhan (HTTP $code)")
+                }
+                val respMime = conn.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                val explicitHtmlWanted = task.fileName.lowercase().let { it.endsWith(".html") || it.endsWith(".htm") }
+                if ((respMime.contains("text/html") || respMime.contains("application/xhtml")) && !explicitHtmlWanted) {
+                    throw IllegalStateException(
+                        "Server mengirim halaman HTML alih-alih berkas. Gunakan 'Perbarui Link' atau tangkap ulang dari Browser."
+                    )
+                }
+                val append = (code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L)
+                val totalLen = if (append) {
+                    val remoteTotal = HttpConnectionHelper.parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+                    if (task.totalBytes > 0L && remoteTotal != null && remoteTotal != task.totalBytes) {
+                        throw IllegalStateException(
+                            "Ukuran file di tautan baru (${DownloadUtils.formatBytes(remoteTotal)}) tidak cocok dengan file lama (${DownloadUtils.formatBytes(task.totalBytes)})."
+                        )
+                    }
+                    remoteTotal ?: task.totalBytes
+                } else {
+                    val cl = HttpConnectionHelper.contentLengthLongCompat(conn)
+                    if (cl > 0L) cl else task.totalBytes
+                }
+
+                if (totalLen > 0L) {
+                    val needed = (totalLen - (if (append) existingLen else 0L)).coerceAtLeast(0L)
+                    if (!StorageExportHelper.hasEnoughDiskSpace(context, needed)) {
+                        throw InsufficientStorageException(
+                            "Penyimpanan tidak cukup. Butuh ${DownloadUtils.formatBytes(needed)} ruang kosong."
+                        )
+                    }
+                }
+
+                var written = if (append) existingLen else 0L
+                var lastTickMs = System.currentTimeMillis()
+                var bytesInTick = 0L
+
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    if (!append) raf.setLength(0L)
+                    raf.seek(written)
+                    val buf = ByteArray(32 * 1024)
+                    HttpConnectionHelper.openDecodedInputStream(conn).use { input ->
+                        while (!cancelled.get()) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            speedLimiter.consume(n)
+                            raf.write(buf, 0, n)
+                            written += n
+                            bytesInTick += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastTickMs >= 320L) {
+                                val dtSec = maxOf(0.1, (now - lastTickMs) / 1000.0)
+                                val speed = (bytesInTick / dtSec).toLong()
+                                val eta = if (totalLen > written && speed > 0L) (totalLen - written) / speed else -1L
+                                lastTickMs = now
+                                bytesInTick = 0L
+                                val snapWritten = written
+                                val singleSeg = listOf(
+                                    SegmentState(
+                                        index = 0,
+                                        startByte = 0L,
+                                        endByte = maxOf(totalLen - 1L, snapWritten - 1L),
+                                        downloadedBytes = snapWritten,
+                                        active = true
+                                    )
                                 )
+                                DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
+                                    copy(
+                                        totalBytes = totalLen,
+                                        downloadedBytes = snapWritten,
+                                        speedBytesPerSec = speed,
+                                        etaSeconds = eta,
+                                        retryCount = 0,
+                                        activeConnections = 1,
+                                        segments = singleSeg
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (!cancelled.get()) {
-                if (totalLen > 0L && written < totalLen) {
-                    throw EOFException("Aliran terputus sebelum file selesai ($written / $totalLen byte)")
-                }
-                val finalTotal = if (totalLen > 0L) totalLen else written
-                DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
-                    copy(
-                        totalBytes = finalTotal,
-                        downloadedBytes = written,
-                        retryCount = 0,
-                        segments = listOf(
-                            SegmentState(0, 0L, maxOf(0L, finalTotal - 1L), written, active = false)
+                if (!cancelled.get()) {
+                    if (totalLen > 0L && written < totalLen) {
+                        throw EOFException("Aliran terputus sebelum file selesai ($written / $totalLen byte)")
+                    }
+                    val finalTotal = if (totalLen > 0L) totalLen else written
+                    DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                        copy(
+                            totalBytes = finalTotal,
+                            downloadedBytes = written,
+                            retryCount = 0,
+                            segments = listOf(
+                                SegmentState(0, 0L, maxOf(0L, finalTotal - 1L), written, active = false)
+                            )
                         )
-                    )
+                    }
                 }
+                break
+            } finally {
+                conn?.disconnect()
             }
-        } finally {
-            conn?.disconnect()
         }
     }
 
@@ -598,18 +732,26 @@ class DownloadWorkerRunner(
             val rangeHeader = "bytes=$resumeAt-$targetEnd"
             var conn: HttpURLConnection? = null
             try {
-                val (opened, _) = HttpConnectionHelper.openWithRedirects(
+                val (opened, _, _) = HttpConnectionHelper.openResilientGet(
                     initialUrl = task.url,
-                    method = "GET",
                     rangeHeader = rangeHeader,
                     referer = task.referer,
                     cookieHeader = task.cookieHeader,
-                    userAgent = task.userAgent
+                    preferredUserAgent = task.userAgent
                 )
                 conn = opened
                 val code = conn.responseCode
                 if (code == 408 || code == 429 || code in 500..504) {
                     throw TransientHttpException(code, "Segmen ${slot.index + 1} tertunda (HTTP $code)")
+                }
+                if (code == HttpURLConnection.HTTP_FORBIDDEN ||
+                    code == HttpURLConnection.HTTP_UNAUTHORIZED ||
+                    code == 416
+                ) {
+                    throw HttpStatusRejectionException(
+                        code,
+                        "Segmen ${slot.index + 1} ditolak server (HTTP $code)"
+                    )
                 }
                 val allowSingleFull200 = (slot.index == 0 && resumeAt == 0L && slotCountProvider() == 1)
                 if (code != HttpURLConnection.HTTP_PARTIAL && !(code == HttpURLConnection.HTTP_OK && allowSingleFull200)) {
@@ -679,11 +821,12 @@ class DownloadWorkerRunner(
         var resolvedUrl = task.url
         var conn: HttpURLConnection? = null
         try {
-            val (opened, finalUrl) = HttpConnectionHelper.openWithRedirects(
+            val (opened, finalUrl, _) = HttpConnectionHelper.openResilientGet(
                 initialUrl = task.url,
+                rangeHeader = null,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                userAgent = task.userAgent
+                preferredUserAgent = task.userAgent
             )
             conn = opened
             resolvedUrl = finalUrl
@@ -694,7 +837,9 @@ class DownloadWorkerRunner(
             if (code !in 200..299) {
                 throw IllegalStateException("Gagal membaca playlist HLS (HTTP $code)")
             }
-            playlistText = opened.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            playlistText = HttpConnectionHelper.openDecodedInputStream(opened)
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
         } finally {
             conn?.disconnect()
         }
@@ -705,15 +850,21 @@ class DownloadWorkerRunner(
                 ?: throw IllegalStateException("Playlist HLS tidak berisi aliran video")
             var subConn: HttpURLConnection? = null
             try {
-                val (opened, subUrl) = HttpConnectionHelper.openWithRedirects(
+                val (opened, subUrl, _) = HttpConnectionHelper.openResilientGet(
                     initialUrl = best.url,
+                    rangeHeader = null,
                     referer = task.referer,
                     cookieHeader = task.cookieHeader,
-                    userAgent = task.userAgent
+                    preferredUserAgent = task.userAgent
                 )
                 subConn = opened
                 resolvedUrl = subUrl
-                playlistText = opened.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                if (opened.responseCode !in 200..299) {
+                    throw IllegalStateException("Gagal membuka varian playlist HLS (HTTP ${opened.responseCode})")
+                }
+                playlistText = HttpConnectionHelper.openDecodedInputStream(opened)
+                    .bufferedReader(Charsets.UTF_8)
+                    .use { it.readText() }
                 parsed = HlsPlaylistParser.parse(resolvedUrl, playlistText)
                 // Persist selected variant URL so pause/resume stays locked to the exact stream
                 DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
@@ -758,11 +909,12 @@ class DownloadWorkerRunner(
                     var segConn: HttpURLConnection? = null
                     val bytesBeforeSeg = totalBytesWritten
                     try {
-                        val (opened, _) = HttpConnectionHelper.openWithRedirects(
+                        val (opened, _, _) = HttpConnectionHelper.openResilientGet(
                             initialUrl = seg.url,
+                            rangeHeader = null,
                             referer = task.referer,
                             cookieHeader = task.cookieHeader,
-                            userAgent = task.userAgent
+                            preferredUserAgent = task.userAgent
                         )
                         segConn = opened
                         val code = opened.responseCode
@@ -886,14 +1038,18 @@ class DownloadWorkerRunner(
     private fun fetchBytes(url: String, task: DownloadTask): ByteArray {
         var conn: HttpURLConnection? = null
         try {
-            val (opened, _) = HttpConnectionHelper.openWithRedirects(
+            val (opened, _, _) = HttpConnectionHelper.openResilientGet(
                 initialUrl = url,
+                rangeHeader = null,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                userAgent = task.userAgent
+                preferredUserAgent = task.userAgent
             )
             conn = opened
-            return opened.inputStream.use { it.readBytes() }
+            if (opened.responseCode !in 200..299) {
+                throw IllegalStateException("Gagal memuat data pendukung HLS (HTTP ${opened.responseCode})")
+            }
+            return HttpConnectionHelper.openDecodedInputStream(opened).use { it.readBytes() }
         } finally {
             conn?.disconnect()
         }
