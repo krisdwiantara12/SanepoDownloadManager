@@ -548,4 +548,62 @@ class SanepoDownloadTest {
         assertEquals("new Uint8Array([1,2,3])", tokenJs)
         assertEquals(43200L, ttl)
     }
+
+    @Test
+    fun fileHostingNormalizationMediaFireAudioOnlyAndCommonsCompressWork() {
+        assertEquals(
+            "https://drive.usercontent.google.com/download?id=1AbC_dEf234&export=download&confirm=t",
+            DownloadUtils.normalizeDirectFileHostingUrl("https://drive.google.com/file/d/1AbC_dEf234/view?usp=sharing")
+        )
+        assertEquals(
+            "https://www.dropbox.com/s/xyz123/lagu.mp3?dl=1",
+            DownloadUtils.normalizeDirectFileHostingUrl("https://www.dropbox.com/s/xyz123/lagu.mp3?dl=0")
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/user/repo/main/dist/app.zip",
+            DownloadUtils.normalizeDirectFileHostingUrl("https://github.com/user/repo/blob/main/dist/app.zip")
+        )
+
+        val mfHtml = """
+            <html><head><title>AlbumMP3</title></head><body>
+            <a id="downloadButton" href="https://download2265.mediafire.com/abc/album.zip">Download</a>
+            </body></html>
+        """.trimIndent()
+        val mfExtracted = SocialMediaExtractor.extractFromHtml("https://www.mediafire.com/file/abc/album.zip/file", mfHtml)
+        assertTrue(mfExtracted.streams.any { it.url == "https://download2265.mediafire.com/abc/album.zip" })
+
+        val audioOnlyJson = """
+            {
+              "id": "sc123",
+              "title": "Chill Track",
+              "ext": "mp3",
+              "formats": [
+                {"format_id": "mp3_128", "ext": "mp3", "vcodec": "none", "acodec": "mp3", "filesize": 4500000}
+              ]
+            }
+        """.trimIndent()
+        val mapperCls = Class.forName("com.fasterxml.jackson.databind.ObjectMapper")
+        val mapper = mapperCls.getDeclaredConstructor().newInstance()
+        val readValue = mapperCls.getMethod("readValue", String::class.java, Class::class.java)
+        val audioInfo = readValue.invoke(
+            mapper,
+            audioOnlyJson,
+            com.yausername.youtubedl_android.mapper.VideoInfo::class.java
+        ) as com.yausername.youtubedl_android.mapper.VideoInfo
+        val audioOpts = YtDlpEngine.buildExtractedOptionsFromVideoInfo(audioInfo, "Chill Track", "https://soundcloud.com/artist/chill")
+        assertTrue(audioOpts.isNotEmpty())
+        assertEquals("audio/mpeg", audioOpts.first().mimeType)
+        assertTrue(audioOpts.first().fileName.endsWith(".mp3"))
+        assertFalse("Audio-only track should not show fake MP4 video option", audioOpts.any { it.mimeType == "video/mp4" })
+
+        // Verify Apache Commons Compress Zip ExtraFieldUtils static reflection path (fixed R8 v1.f crash)
+        val zipShortCls = Class.forName("org.apache.commons.compress.archivers.zip.ZipShort")
+        val extraUtilsCls = Class.forName("org.apache.commons.compress.archivers.zip.ExtraFieldUtils")
+        val zipShort = zipShortCls.getDeclaredConstructor(Int::class.javaPrimitiveType).newInstance(0x5455)
+        val extra = extraUtilsCls.getMethod("createExtraField", zipShortCls).invoke(null, zipShort)
+        assertNotNull(extra)
+
+        val nestedErr = ExceptionInInitializerError(NoSuchMethodException("missing ctor"))
+        assertEquals("missing ctor", DownloadUtils.describeErrorChain(nestedErr))
+    }
 }

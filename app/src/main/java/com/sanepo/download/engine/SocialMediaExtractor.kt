@@ -438,8 +438,10 @@ object SocialMediaExtractor {
                 return
             }
             val isHls = DownloadUtils.isHlsUrlOrMime(clean, mimeHint)
-            val ext = DownloadUtils.inferExtensionFromUrlOrQuery(clean, mimeHint) ?: if (isHls) "mp4" else "mp4"
-            val nameCandidate = if (clean.contains(".zip", ignoreCase = true) || clean.contains(".apk", ignoreCase = true) || clean.contains(".pdf", ignoreCase = true)) {
+            val ext = DownloadUtils.inferExtensionFromUrlOrQuery(clean, mimeHint) ?: "mp4"
+            val nameCandidate = if (DownloadUtils.hasDirectBinaryOrArchiveExtension(clean) ||
+                DownloadUtils.hasDirectAudioOrVideoExtension(clean)
+            ) {
                 DownloadUtils.resolveFileName(clean, null, mimeHint, isHls)
             } else {
                 "$baseTitle.$ext"
@@ -524,8 +526,18 @@ object SocialMediaExtractor {
             addStream("${platform ?: "HTML5"} · Stream Langsung", u, mime)
         }
 
-        // 6. Embedded .m3u8 / .mp4 / .zip / .apk direct URLs in HTML scripts/links
-        val directMediaRegex = Regex("""(https?(?::|:\\u002F\\u002F|:\\/\\/)[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|mov|mp3|m4a|zip|rar|7z|apk)(?:\?[^\s"'<>]*)?)""", RegexOption.IGNORE_CASE)
+        // 6. MediaFire / file-hosting direct download button & universal downloadable file links
+        val mediaFireBtn1 = Regex("""id=["']downloadButton["'][^>]*href=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+        for (m in mediaFireBtn1.findAll(html)) {
+            addStream("MediaFire · Unduhan Langsung", m.groupValues[1], "application/octet-stream")
+        }
+        val mediaFireBtn2 = Regex("""href=["'](https?://download\d*\.mediafire\.com/[^"']+)["']""", RegexOption.IGNORE_CASE)
+        for (m in mediaFireBtn2.findAll(html)) {
+            addStream("MediaFire · Unduhan Langsung", m.groupValues[1], "application/octet-stream")
+        }
+
+        // 7. Embedded direct media, audio, archive, document & program URLs in HTML scripts/links
+        val directMediaRegex = Regex("""(https?(?::|:\\u002F\\u002F|:\\/\\/)[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|mov|mkv|avi|mp3|m4a|flac|wav|ogg|aac|opus|zip|rar|7z|tar|gz|bz2|xz|apk|xapk|apkm|pdf|docx|xlsx|iso|exe|torrent)(?:\?[^\s"'<>]*)?)""", RegexOption.IGNORE_CASE)
         var count = 0
         for (m in directMediaRegex.findAll(html)) {
             val u = m.groupValues[1]

@@ -1051,14 +1051,15 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                                 }
                             }
                         }.onFailure { err ->
+                            val friendlyErr = DownloadUtils.describeErrorChain(err)
                             val isYtSupported = YtDlpEngine.resolveEffectiveYtDlpTarget(rawUrl, referer) != null
                             if (isYtSupported) {
-                                tvProbe.text = "Info awal lambat/tertahan (${err.message ?: "403"}). Ketuk 'Unduh Sekarang' untuk mode PO Token & Client Fallback otomatis."
+                                tvProbe.text = "Info awal tertahan ($friendlyErr). Ketuk 'Unduh Sekarang' untuk mode PO Token & Client Fallback otomatis."
                                 tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_warn))
                                 btnBrowserSniff.visibility = View.VISIBLE
                                 btnBrowserSniff.text = "Atau Buka di Browser Internal (Login)"
                             } else {
-                                tvProbe.text = "Gagal memeriksa tautan: ${err.message ?: err.javaClass.simpleName}"
+                                tvProbe.text = "Gagal memeriksa tautan: $friendlyErr"
                                 tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_err))
                                 val plat = SocialMediaExtractor.detectSocialPlatformName(rawUrl)
                                 if (plat != null) {

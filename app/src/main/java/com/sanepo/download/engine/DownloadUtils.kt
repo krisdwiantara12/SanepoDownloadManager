@@ -100,6 +100,66 @@ object DownloadUtils {
         return ext in DOC_EXTS || ext in PROG_EXTS || ext in ARCHIVE_EXTS || ext == "torrent"
     }
 
+    fun hasDirectAudioOrVideoExtension(rawUrl: String): Boolean {
+        val ext = extractUrlPathExtension(rawUrl)
+        return ext in MUSIC_EXTS || ext in VIDEO_EXTS
+    }
+
+    /** Converts common cloud/repo viewer URLs (Google Drive, Dropbox, GitHub blob) into direct download endpoints. */
+    fun normalizeDirectFileHostingUrl(rawUrl: String): String {
+        val clean = rawUrl.trim()
+        if (!isHttpUrl(clean)) return clean
+        return try {
+            val u = URL(clean)
+            val host = u.host.lowercase(Locale.ROOT)
+            when {
+                host == "drive.google.com" -> {
+                    val fileMatch = Regex("""/file/d/([A-Za-z0-9_-]+)""").find(u.path.orEmpty())
+                    val queryId = u.query.orEmpty().split('&')
+                        .firstOrNull { it.startsWith("id=") }
+                        ?.substring(3)
+                        ?.takeIf { it.isNotBlank() }
+                    val fileId = fileMatch?.groupValues?.get(1) ?: queryId
+                    if (!fileId.isNullOrBlank()) {
+                        "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
+                    } else clean
+                }
+                host == "dropbox.com" || host.endsWith(".dropbox.com") -> {
+                    when {
+                        clean.contains("dl=0") -> clean.replace("dl=0", "dl=1")
+                        clean.contains("dl=1") -> clean
+                        clean.contains('?') -> "$clean&dl=1"
+                        else -> "$clean?dl=1"
+                    }
+                }
+                host == "github.com" && u.path.orEmpty().contains("/blob/") -> {
+                    val rawPath = u.path.replaceFirst("/blob/", "/")
+                    "https://raw.githubusercontent.com$rawPath"
+                }
+                else -> clean
+            }
+        } catch (_: Throwable) {
+            clean
+        }
+    }
+
+    /** Extracts a human-readable root cause from nested exceptions instead of opaque class names. */
+    fun describeErrorChain(t: Throwable, maxLen: Int = 180): String {
+        var cur: Throwable? = t
+        val messages = mutableListOf<String>()
+        var depth = 0
+        while (cur != null && depth < 6) {
+            val m = cur.message?.trim().orEmpty()
+            if (m.isNotEmpty() && !messages.contains(m)) {
+                messages.add(m)
+            }
+            cur = cur.cause
+            depth++
+        }
+        val combined = if (messages.isNotEmpty()) messages.last() else t.javaClass.simpleName
+        return if (combined.length > maxLen) combined.take(maxLen - 3) + "..." else combined
+    }
+
     fun isHlsUrlOrMime(url: String, mimeType: String?): Boolean {
         val cleanPath = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
         val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()

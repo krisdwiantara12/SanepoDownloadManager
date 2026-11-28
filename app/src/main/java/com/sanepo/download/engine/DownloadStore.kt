@@ -186,7 +186,7 @@ object DownloadStore {
         }
         val task = DownloadTask(
             id = taskId,
-            url = url.trim(),
+            url = DownloadUtils.normalizeDirectFileHostingUrl(url.trim()),
             referer = referer?.ifBlank { null },
             cookieHeader = cookieHeader?.ifBlank { null },
             userAgent = userAgent?.ifBlank { null },
@@ -221,7 +221,7 @@ object DownloadStore {
         val cleanConns = connections.coerceIn(1, 16)
         synchronized(writeLock) {
             for (rawUrl in urls) {
-                val url = rawUrl.trim()
+                val url = DownloadUtils.normalizeDirectFileHostingUrl(rawUrl.trim())
                 if (!DownloadUtils.isHttpUrl(url)) continue
                 val isHls = DownloadUtils.isHlsUrlOrMime(url, null)
                 val guessName = DownloadUtils.resolveFileName(url, null, null, isHls)

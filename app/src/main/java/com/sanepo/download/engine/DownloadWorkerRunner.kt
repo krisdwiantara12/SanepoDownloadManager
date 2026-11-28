@@ -1273,7 +1273,7 @@ class DownloadWorkerRunner(
     }
 
     private fun buildFriendlyError(t: Throwable): String {
-        val msg = t.message.orEmpty()
+        val msg = DownloadUtils.describeErrorChain(t, maxLen = 220)
         return when {
             t is InsufficientStorageException -> msg
             msg.contains("Sign in to confirm", ignoreCase = true) ||
@@ -1284,7 +1284,7 @@ class DownloadWorkerRunner(
                 "$msg. Ketuk 'Perbarui Link' untuk menyegarkan alamat unduhan tanpa mengulang dari 0%, atau aktifkan sesi login di Browser Internal."
             msg.contains("UnknownHost", ignoreCase = true) || msg.contains("ConnectException", ignoreCase = true) ->
                 "Koneksi terputus ($msg). Periksa internet lalu ketuk Lanjut."
-            else -> msg.ifBlank { t.javaClass.simpleName }
+            else -> msg
         }
     }
 }

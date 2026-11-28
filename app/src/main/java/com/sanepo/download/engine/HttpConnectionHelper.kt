@@ -129,13 +129,18 @@ object HttpConnectionHelper {
                 }
                 if (currentMethod == "GET" && extraHeaders.isEmpty() && !hostKey.contains("googlevideo.com")) {
                     val isDesktopUa = activeUa.contains("Windows NT", ignoreCase = true)
+                    val isDirectAsset = rangeHeader != null ||
+                        DownloadUtils.hasDirectBinaryOrArchiveExtension(currentUrl) ||
+                        DownloadUtils.hasDirectAudioOrVideoExtension(currentUrl)
                     setRequestProperty("Sec-CH-UA", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
                     setRequestProperty("Sec-CH-UA-Mobile", if (isDesktopUa) "?0" else "?1")
                     setRequestProperty("Sec-CH-UA-Platform", if (isDesktopUa) "\"Windows\"" else "\"Android\"")
-                    setRequestProperty("Sec-Fetch-Dest", "document")
-                    setRequestProperty("Sec-Fetch-Mode", "navigate")
-                    setRequestProperty("Sec-Fetch-Site", if (!effectiveReferer.isNullOrBlank()) "cross-site" else "none")
-                    setRequestProperty("Upgrade-Insecure-Requests", "1")
+                    if (!isDirectAsset) {
+                        setRequestProperty("Sec-Fetch-Dest", "document")
+                        setRequestProperty("Sec-Fetch-Mode", "navigate")
+                        setRequestProperty("Sec-Fetch-Site", if (!effectiveReferer.isNullOrBlank()) "cross-site" else "none")
+                        setRequestProperty("Upgrade-Insecure-Requests", "1")
+                    }
                 }
                 if (!effectiveReferer.isNullOrBlank()) {
                     setRequestProperty("Referer", effectiveReferer)
@@ -271,7 +276,7 @@ object HttpConnectionHelper {
         cookieHeader: String? = null,
         userAgent: String? = null
     ): UrlProbeResult {
-        val cleanUrl = normalizeRequestUrl(rawUrl)
+        val cleanUrl = normalizeRequestUrl(DownloadUtils.normalizeDirectFileHostingUrl(rawUrl))
 
         // Primary yt-dlp extraction for YouTube, Shorts, TikTok, IG, FB, X, Reddit, etc.
         val ytHook = ytDlpProbeHook
@@ -453,7 +458,7 @@ object HttpConnectionHelper {
                     streamConn?.disconnect()
                 }
             }
-            if (extracted.streams.isEmpty() && !DownloadUtils.hasDirectBinaryOrArchiveExtension(resolvedUrl)) {
+            if (!DownloadUtils.hasDirectBinaryOrArchiveExtension(resolvedUrl)) {
                 val ytRescue = runCatching {
                     ytDlpProbeHook?.invoke(resolvedUrl, referer, cookieHeader, effectiveUa)
                 }.getOrNull()

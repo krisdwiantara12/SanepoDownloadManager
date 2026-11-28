@@ -58,10 +58,12 @@ object YtDlpEngine {
 
     private val YTDLP_PRIORITY_DOMAINS = setOf(
         "youtube.com", "youtu.be", "youtube-nocookie.com",
-        "tiktok.com", "instagram.com", "facebook.com", "fb.watch", "fb.com",
+        "tiktok.com", "douyin.com", "instagram.com", "facebook.com", "fb.watch", "fb.com",
         "threads.net", "threads.com", "twitter.com", "x.com",
         "reddit.com", "redd.it", "vimeo.com", "dailymotion.com", "dai.ly",
-        "bilibili.com", "b23.tv", "soundcloud.com", "twitch.tv",
+        "bilibili.com", "b23.tv", "soundcloud.com", "bandcamp.com", "mixcloud.com", "audiomack.com",
+        "twitch.tv", "kick.com", "rumble.com", "odysee.com", "streamable.com",
+        "ok.ru", "vk.com", "vidio.com",
         "snackvideo.com", "kwai.com", "pinterest.com", "pin.it"
     )
 
@@ -519,63 +521,69 @@ object YtDlpEngine {
         pageUrl: String
     ): List<ExtractedMediaStream> {
         val formats: List<VideoFormat> = info.formats.orEmpty()
+        val infoExt = info.ext.orEmpty().lowercase(Locale.ROOT)
+        val hasAnyVideo = formats.any { hasVideoCodec(it) } ||
+            infoExt in setOf("mp4", "webm", "mkv", "mov")
         val bestAudioBytes = formats
             .filter { f -> !hasVideoCodec(f) && hasAudioCodec(f) }
             .maxOfOrNull { formatBytes(it) }
+            ?: estimateInfoSizeBytes(info).takeIf { !hasAnyVideo && it > 0L }
             ?: 0L
 
         val out = mutableListOf<ExtractedMediaStream>()
-        val bestEstimated = estimateInfoSizeBytes(info).takeIf { it > 0L }
-            ?: ((formats.filter { hasVideoCodec(it) }.maxOfOrNull { formatBytes(it) } ?: 0L) + bestAudioBytes).let {
-                if (it > 0L) it else -1L
-            }
+        if (hasAnyVideo) {
+            val bestEstimated = estimateInfoSizeBytes(info).takeIf { it > 0L }
+                ?: ((formats.filter { hasVideoCodec(it) }.maxOfOrNull { formatBytes(it) } ?: 0L) + bestAudioBytes).let {
+                    if (it > 0L) it else -1L
+                }
 
-        out.add(
-            ExtractedMediaStream(
-                label = "Kualitas Terbaik + Suara (Otomatis · MP4${sizeLabelSuffix(bestEstimated)})",
-                url = pageUrl,
-                fileName = "$safeTitle.mp4",
-                mimeType = "video/mp4",
-                totalBytes = bestEstimated,
-                isHls = false,
-                hasAudioTrack = true,
-                referer = pageUrl,
-                useYtDlp = true,
-                ytDlpFormatSelector = SELECTOR_BEST_MP4
-            )
-        )
-
-        val standardCaps = listOf(2160 to "4K 2160p", 1440 to "2K 1440p", 1080 to "1080p HD", 720 to "720p HD", 480 to "480p SD", 360 to "360p")
-        val availableHeights = formats.filter { hasVideoCodec(it) && it.height > 0 }.map { it.height }.toSet()
-        for ((cap, capLabel) in standardCaps) {
-            val matching = formats.filter { hasVideoCodec(it) && it.height in (cap - 120)..cap }
-            if (matching.isEmpty() && availableHeights.none { it <= cap }) continue
-            if (matching.isEmpty()) continue
-            val bestVideoAtCap = matching.maxOfOrNull { formatBytes(it) } ?: 0L
-            val estSize = when {
-                bestVideoAtCap > 0L && matching.all { !hasAudioCodec(it) } && bestAudioBytes > 0L -> bestVideoAtCap + bestAudioBytes
-                bestVideoAtCap > 0L -> bestVideoAtCap
-                else -> -1L
-            }
             out.add(
                 ExtractedMediaStream(
-                    label = "$capLabel (Video+Suara · MP4${sizeLabelSuffix(estSize)})",
+                    label = "Kualitas Terbaik + Suara (Otomatis · MP4${sizeLabelSuffix(bestEstimated)})",
                     url = pageUrl,
                     fileName = "$safeTitle.mp4",
                     mimeType = "video/mp4",
-                    totalBytes = estSize,
+                    totalBytes = bestEstimated,
                     isHls = false,
                     hasAudioTrack = true,
                     referer = pageUrl,
                     useYtDlp = true,
-                    ytDlpFormatSelector = buildFormatSelectorForMaxHeight(cap)
+                    ytDlpFormatSelector = SELECTOR_BEST_MP4
                 )
             )
+
+            val standardCaps = listOf(2160 to "4K 2160p", 1440 to "2K 1440p", 1080 to "1080p HD", 720 to "720p HD", 480 to "480p SD", 360 to "360p")
+            val availableHeights = formats.filter { hasVideoCodec(it) && it.height > 0 }.map { it.height }.toSet()
+            for ((cap, capLabel) in standardCaps) {
+                val matching = formats.filter { hasVideoCodec(it) && it.height in (cap - 120)..cap }
+                if (matching.isEmpty() && availableHeights.none { it <= cap }) continue
+                if (matching.isEmpty()) continue
+                val bestVideoAtCap = matching.maxOfOrNull { formatBytes(it) } ?: 0L
+                val estSize = when {
+                    bestVideoAtCap > 0L && matching.all { !hasAudioCodec(it) } && bestAudioBytes > 0L -> bestVideoAtCap + bestAudioBytes
+                    bestVideoAtCap > 0L -> bestVideoAtCap
+                    else -> -1L
+                }
+                out.add(
+                    ExtractedMediaStream(
+                        label = "$capLabel (Video+Suara · MP4${sizeLabelSuffix(estSize)})",
+                        url = pageUrl,
+                        fileName = "$safeTitle.mp4",
+                        mimeType = "video/mp4",
+                        totalBytes = estSize,
+                        isHls = false,
+                        hasAudioTrack = true,
+                        referer = pageUrl,
+                        useYtDlp = true,
+                        ytDlpFormatSelector = buildFormatSelectorForMaxHeight(cap)
+                    )
+                )
+            }
         }
 
         out.add(
             ExtractedMediaStream(
-                label = "Audio Saja · MP3 (Konversi FFmpeg)",
+                label = if (hasAnyVideo) "Audio Saja · MP3 (Konversi FFmpeg)" else "Audio Terbaik · MP3 (FFmpeg${sizeLabelSuffix(bestAudioBytes.takeIf { it > 0L } ?: -1L)})",
                 url = pageUrl,
                 fileName = "$safeTitle.mp3",
                 mimeType = "audio/mpeg",

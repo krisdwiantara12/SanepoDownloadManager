@@ -1,12 +1,12 @@
 {
-  "tagName": "v1.6.0",
-  "releaseName": "Sanepo Download Manager v1.6.0",
-  "body": "v1.6.0: Solusi mendalam anti-HTTP 403 berbasis pola GitHub YTDLnis/Seal/yt-dlp: (1) membundel inti terbaru yt-dlp 2026.11.24.232653 langsung di APK menggantikan versi 2025.11.12 bawaan AAR dengan auto-upgrade di perangkat; (2) memasang Pembangkit PO Token BotGuard di perangkat (po_token.html + YouTubePoTokenProvider melalui WebView offline + /api/jnn/v1); (3) waterfall ekstraksi 3-lapis otomatis (Standard -> WebView PO Token web/mweb + --remote-components ejs:github + IPv4 -> fallback multi-klien tv/android/web_safari/visionos); (4) menutup celah URL googlevideo.com dari Browser Internal maupun fallback HTTP agar selalu masuk yt-dlp + penyaringan cookie khusus sesi login; dan (5) penambahan header Chrome Sec-CH-UA / Sec-Fetch-* serta eskalasi penyelamat yt-dlp untuk unduhan web 403.",
-  "publishedAt": "2026-11-28T18:30:00Z",
+  "tagName": "v1.7.0",
+  "releaseName": "Sanepo Download Manager v1.7.0",
+  "body": "v1.7.0: Perbaikan fatal crash R8 'Tertahan (v1.f)' dan dukungan unduhan universal lintas video, audio/MP3, arsip, serta file cloud: (1) aturan R8/ProGuard mempertahankan penuh org.apache.commons.**, com.yausername.**, com.fasterxml.jackson.**, dan atribut anotasi/JavascriptInterface agar inisialisasi Python + yt-dlp + Jackson tidak lagi gagal di APK release; (2) normalisasi otomatis tautan langsung Google Drive (/file/d, open?id, uc?id -> drive.usercontent.google.com), Dropbox (dl=0 -> dl=1), GitHub (/blob/ -> raw.githubusercontent.com), serta ekstraktor langsung MediaFire; (3) dukungan penuh lagu/audio-only (SoundCloud, Bandcamp, Mixcloud, Audiomack, MP3, M4A, FLAC, WAV, OGG, AAC, OPUS) dan perluasan situs yt-dlp (Douyin, Kick, Rumble, Odysee, Streamable, OK.ru, VK, Vidio, plus 1.000+ situs); (4) pembersihan header Sec-Fetch-Dest pada unduhan biner/arsip agar tidak ditolak CDN/S3 ketat serta eskalasi halaman HTML ke yt-dlp; dan (5) pesan error menampilkan penyebab akar yang sebenarnya melalui describeErrorChain.",
+  "publishedAt": "2026-11-28T18:52:00Z",
   "htmlUrl": "https://github.com/krisdwiantara12/SanepoDownloadManager/releases",
   "isPreRelease": false,
-  "apkAssetName": "SanepoDownloadManager-v1.6.0.apk",
-  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.6.0.apk",
-  "apkSizeBytes": 57703805,
-  "expectedSha256": "98a4c85ed1fd3db64039ba20323d0ff2476ee270f5326e0b97d102548cb03cba"
+  "apkAssetName": "SanepoDownloadManager-v1.7.0.apk",
+  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.7.0.apk",
+  "apkSizeBytes": 57882433,
+  "expectedSha256": "43b0434a8f771a57bf46a26d1e428ad2041c5bdbd257d1ec1854ebdc74d0f665"
 }
