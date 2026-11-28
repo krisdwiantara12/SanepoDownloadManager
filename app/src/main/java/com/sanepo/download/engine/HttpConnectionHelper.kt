@@ -2,13 +2,16 @@ package com.sanepo.download.engine
 
 import android.os.Build
 import com.sanepo.download.model.UrlProbeResult
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 object HttpConnectionHelper {
 
     const val DEFAULT_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 SanepoDM/1.1"
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 SanepoDM/1.2"
 
     fun openWithRedirects(
         initialUrl: String,
@@ -97,6 +100,7 @@ object HttpConnectionHelper {
         var contentType: String? = null
         var totalBytes = -1L
         var supportsResume = false
+        var htmlSnippet: String? = null
 
         var conn: HttpURLConnection? = null
         try {
@@ -114,8 +118,27 @@ object HttpConnectionHelper {
             val code = conn.responseCode
             contentDisposition = conn.getHeaderField("Content-Disposition")
             contentType = conn.contentType
+            val rawMimeLower = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val isHtmlResponse = rawMimeLower.contains("text/html") || rawMimeLower.contains("application/xhtml+xml")
 
-            if (code == HttpURLConnection.HTTP_PARTIAL) {
+            if (isHtmlResponse && code in 200..299) {
+                // Server returned an HTML page (social video / share link / web page): fetch up to 512 KB via full GET to extract video streams
+                conn.disconnect()
+                conn = null
+                val (htmlConn, htmlUrl) = openWithRedirects(
+                    initialUrl = resolvedUrl,
+                    method = "GET",
+                    referer = referer,
+                    cookieHeader = cookieHeader,
+                    userAgent = userAgent,
+                    readTimeoutMs = 15_000
+                )
+                conn = htmlConn
+                resolvedUrl = htmlUrl
+                if (htmlConn.responseCode in 200..299) {
+                    htmlSnippet = readBoundedUtf8(htmlConn.inputStream, maxBytes = 512 * 1024)
+                }
+            } else if (code == HttpURLConnection.HTTP_PARTIAL) {
                 supportsResume = true
                 val cr = conn.getHeaderField("Content-Range")
                 totalBytes = parseTotalFromContentRange(cr) ?: contentLengthLongCompat(conn)
@@ -124,7 +147,6 @@ object HttpConnectionHelper {
                 totalBytes = contentLengthLongCompat(conn)
                 val ar = conn.getHeaderField("Accept-Ranges")
                 supportsResume = ar?.contains("bytes", ignoreCase = true) == true
-                // Abort immediately without reading body if server ignored Range and sent 200 OK
                 conn.disconnect()
                 conn = null
             } else if (code == HttpURLConnection.HTTP_FORBIDDEN || code == HttpURLConnection.HTTP_UNAUTHORIZED || code == 416) {
@@ -151,9 +173,83 @@ object HttpConnectionHelper {
             conn?.disconnect()
         }
 
+        val rawMime = contentType?.substringBefore(';')?.trim().orEmpty()
+        val isHtmlPage = rawMime.contains("text/html", ignoreCase = true) ||
+            rawMime.contains("application/xhtml+xml", ignoreCase = true)
+
+        if (isHtmlPage && !htmlSnippet.isNullOrBlank()) {
+            val extracted = SocialMediaExtractor.extractFromHtml(resolvedUrl, htmlSnippet)
+            val best = extracted.streams.firstOrNull()
+            if (best != null && !best.isHls && best.totalBytes <= 0L) {
+                // Probe direct video/file URL for exact size & HTTP 206 multi-segment support
+                var streamConn: HttpURLConnection? = null
+                try {
+                    val (openedStream, finalStreamUrl) = openWithRedirects(
+                        initialUrl = best.url,
+                        method = "GET",
+                        rangeHeader = "bytes=0-0",
+                        referer = resolvedUrl,
+                        cookieHeader = cookieHeader,
+                        userAgent = userAgent,
+                        readTimeoutMs = 12_000
+                    )
+                    streamConn = openedStream
+                    val sCode = openedStream.responseCode
+                    val streamMime = openedStream.contentType?.substringBefore(';')?.trim().orEmpty()
+                    if (sCode == HttpURLConnection.HTTP_PARTIAL || sCode in 200..299) {
+                        val size = if (sCode == HttpURLConnection.HTTP_PARTIAL) {
+                            parseTotalFromContentRange(openedStream.getHeaderField("Content-Range"))
+                                ?: contentLengthLongCompat(openedStream)
+                        } else {
+                            contentLengthLongCompat(openedStream)
+                        }
+                        val resumeOk = (sCode == HttpURLConnection.HTTP_PARTIAL) ||
+                            (openedStream.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true)
+                        val updatedBest = best.copy(
+                            url = finalStreamUrl,
+                            totalBytes = size,
+                            mimeType = streamMime.ifBlank { best.mimeType }
+                        )
+                        val updatedList = listOf(updatedBest) + extracted.streams.drop(1)
+                        return UrlProbeResult(
+                            resolvedUrl = updatedBest.url,
+                            fileName = updatedBest.fileName,
+                            mimeType = updatedBest.mimeType,
+                            category = DownloadUtils.classifyCategory(updatedBest.fileName, updatedBest.mimeType),
+                            totalBytes = updatedBest.totalBytes,
+                            supportsResume = resumeOk,
+                            isHlsStream = false,
+                            isHtmlPage = true,
+                            socialPlatform = extracted.platformName ?: SocialMediaExtractor.detectSocialPlatformName(resolvedUrl),
+                            extractedStreams = updatedList,
+                            requiresBrowserFallback = false,
+                            extractionNote = null
+                        )
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    streamConn?.disconnect()
+                }
+            }
+            return UrlProbeResult(
+                resolvedUrl = best?.url ?: resolvedUrl,
+                fileName = best?.fileName ?: DownloadUtils.resolveFileName(resolvedUrl, contentDisposition, rawMime),
+                mimeType = best?.mimeType ?: rawMime.ifBlank { "text/html" },
+                category = best?.let { DownloadUtils.classifyCategory(it.fileName, it.mimeType) }
+                    ?: com.sanepo.download.model.DownloadCategory.VIDEO,
+                totalBytes = best?.totalBytes ?: -1L,
+                supportsResume = best != null,
+                isHlsStream = best?.isHls ?: false,
+                isHtmlPage = true,
+                socialPlatform = extracted.platformName ?: SocialMediaExtractor.detectSocialPlatformName(resolvedUrl),
+                extractedStreams = extracted.streams,
+                requiresBrowserFallback = extracted.requiresBrowserFallback,
+                extractionNote = extracted.note
+            )
+        }
+
         val isHls = DownloadUtils.isHlsUrlOrMime(resolvedUrl, contentType)
         val fileName = DownloadUtils.resolveFileName(resolvedUrl, contentDisposition, contentType, isHls)
-        val rawMime = contentType?.substringBefore(';')?.trim().orEmpty()
         val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(fileName, rawMime)
         val category = DownloadUtils.classifyCategory(fileName, effectiveMime)
 
@@ -191,8 +287,28 @@ object HttpConnectionHelper {
             totalBytes = totalBytes,
             supportsResume = if (isHls) true else supportsResume,
             isHlsStream = isHls,
-            hlsVariants = variants
+            hlsVariants = variants,
+            isHtmlPage = isHtmlPage,
+            socialPlatform = SocialMediaExtractor.detectSocialPlatformName(resolvedUrl)
         )
+    }
+
+    fun readBoundedUtf8(input: InputStream, maxBytes: Int = 512 * 1024): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        input.use { stream ->
+            while (total < maxBytes) {
+                val toRead = minOf(buf.size, maxBytes - total)
+                val n = stream.read(buf, 0, toRead)
+                if (n < 0) break
+                if (n > 0) {
+                    out.write(buf, 0, n)
+                    total += n
+                }
+            }
+        }
+        return out.toString("UTF-8")
     }
 
     fun parseTotalFromContentRange(header: String?): Long? {

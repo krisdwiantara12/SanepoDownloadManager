@@ -231,6 +231,13 @@ class DownloadWorkerRunner(
                     userAgent = task.userAgent
                 )
                 if (cancelled.get()) throw InterruptedException()
+                val explicitHtmlWanted = task.fileName.lowercase().let { it.endsWith(".html") || it.endsWith(".htm") }
+                if (probe.isHtmlPage && probe.extractedStreams.isEmpty() && !explicitHtmlWanted) {
+                    throw IllegalStateException(
+                        probe.extractionNote
+                            ?: "Tautan mengarah ke halaman web (${probe.socialPlatform ?: "HTML"}), bukan file langsung. Buka di Browser internal untuk menangkap video/file."
+                    )
+                }
                 val conns = if (probe.supportsResume && probe.totalBytes > 0L) task.requestedConnections else 1
                 val plannedSegments = DownloadUtils.planSegments(probe.totalBytes, conns)
                 val shouldAdoptProbedName = task.fileName.startsWith("unduhan_") ||
@@ -322,6 +329,13 @@ class DownloadWorkerRunner(
             }
             if (code !in 200..299) {
                 throw IllegalStateException("Server menolak unduhan (HTTP $code)")
+            }
+            val respMime = conn.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            val explicitHtmlWanted = task.fileName.lowercase().let { it.endsWith(".html") || it.endsWith(".htm") }
+            if ((respMime.contains("text/html") || respMime.contains("application/xhtml")) && !explicitHtmlWanted) {
+                throw IllegalStateException(
+                    "Server mengirim halaman HTML alih-alih berkas. Gunakan 'Perbarui Link' atau tangkap ulang dari Browser."
+                )
             }
             val append = (code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L)
             val totalLen = if (append) {

@@ -84,6 +84,7 @@ data class GrabbedMediaItem(
     val contentLength: Long = -1L,
     val category: DownloadCategory,
     val isHls: Boolean = false,
+    val sourceTag: String? = null,
     val referer: String? = null,
     val cookieHeader: String? = null,
     val userAgent: String? = null,
@@ -117,6 +118,15 @@ data class GlobalDmSettings(
     val chargingOnly: Boolean = false
 )
 
+data class ExtractedMediaStream(
+    val label: String,
+    val url: String,
+    val fileName: String,
+    val mimeType: String,
+    val totalBytes: Long = -1L,
+    val isHls: Boolean = false
+)
+
 data class UrlProbeResult(
     val resolvedUrl: String,
     val fileName: String,
@@ -125,7 +135,12 @@ data class UrlProbeResult(
     val totalBytes: Long,
     val supportsResume: Boolean,
     val isHlsStream: Boolean,
-    val hlsVariants: List<HlsVariant> = emptyList()
+    val hlsVariants: List<HlsVariant> = emptyList(),
+    val isHtmlPage: Boolean = false,
+    val socialPlatform: String? = null,
+    val extractedStreams: List<ExtractedMediaStream> = emptyList(),
+    val requiresBrowserFallback: Boolean = false,
+    val extractionNote: String? = null
 )
 
 data class HlsVariant(

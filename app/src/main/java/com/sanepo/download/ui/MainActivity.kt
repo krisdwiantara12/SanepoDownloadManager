@@ -21,11 +21,13 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -55,6 +57,7 @@ import com.sanepo.download.engine.AppUpdateManager
 import com.sanepo.download.engine.DownloadStore
 import com.sanepo.download.engine.DownloadUtils
 import com.sanepo.download.engine.HttpConnectionHelper
+import com.sanepo.download.engine.SocialMediaExtractor
 import com.sanepo.download.engine.StorageExportHelper
 import com.sanepo.download.engine.ZipArchiveHelper
 import com.sanepo.download.model.DownloadCategory
@@ -751,6 +754,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         val etFileName = view.findViewById<EditText>(R.id.etNewDlFileName)
         val tvProbe = view.findViewById<TextView>(R.id.tvProbeStatus)
         val btnProbe = view.findViewById<Button>(R.id.btnProbeUrl)
+        val btnBrowserSniff = view.findViewById<Button>(R.id.btnOpenInBrowserSniffer)
         val tvQualityNote = view.findViewById<TextView>(R.id.tvNewDlQualityNote)
         val spinnerVariants = view.findViewById<Spinner>(R.id.spinnerHlsVariants)
         val tvSegCount = view.findViewById<TextView>(R.id.tvSegCountVal)
@@ -759,6 +763,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         var chosenSegments = DownloadStore.getSettings().defaultSegments
         var lastProbeResult: UrlProbeResult? = null
         var scheduledStartMs: Long? = null
+        var userEditedName = !initialFileName.isNullOrBlank()
 
         tvSegCount.text = chosenSegments.toString()
         etUrl.setText(initialUrl)
@@ -766,6 +771,25 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             etFileName.setText(initialFileName)
         } else if (DownloadUtils.isHttpUrl(initialUrl)) {
             etFileName.setText(DownloadUtils.resolveFileName(initialUrl, null, null, DownloadUtils.isHlsUrlOrMime(initialUrl, null)))
+        }
+
+        etFileName.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (etFileName.hasFocus()) {
+                    userEditedName = true
+                }
+            }
+        })
+
+        var dialogRef: AlertDialog? = null
+        btnBrowserSniff.setOnClickListener {
+            val targetPage = etUrl.text?.toString()?.trim().orEmpty()
+            dialogRef?.dismiss()
+            if (DownloadUtils.isHttpUrl(targetPage)) {
+                openUrlInBrowserSniffer(targetPage)
+            }
         }
 
         view.findViewById<View>(R.id.btnSegDown).setOnClickListener {
@@ -811,7 +835,13 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_err))
             } else {
                 btnProbe.isEnabled = false
-                tvProbe.text = "Memeriksa ukuran file & dukungan jeda dari server..."
+                btnBrowserSniff.visibility = View.GONE
+                val platformHint = SocialMediaExtractor.detectSocialPlatformName(rawUrl)
+                tvProbe.text = if (platformHint != null) {
+                    "Mendeteksi aliran video $platformHint..."
+                } else {
+                    "Memeriksa tipe berkas, ekstensi, ukuran & dukungan jeda..."
+                }
                 tvProbe.setTextColor(ContextCompat.getColor(this, R.color.accent_ink))
                 probeExecutor.execute {
                     val outcome = runCatching {
@@ -821,26 +851,60 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                         btnProbe.isEnabled = true
                         outcome.onSuccess { res ->
                             lastProbeResult = res
-                            if (etFileName.text.isNullOrBlank() || res.fileName.isNotBlank()) {
+                            if (!userEditedName && res.fileName.isNotBlank()) {
                                 etFileName.setText(res.fileName)
                             }
-                            val sizeStr = DownloadUtils.formatBytes(res.totalBytes)
-                            val resumeStr = if (res.supportsResume) "Mendukung Jeda & Lanjut" else "Tanpa Resume (1 koneksi)"
-                            tvProbe.text = "Ukuran: $sizeStr · $resumeStr · Kategori: ${res.category.label}"
-                            tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_live))
-
-                            if (res.isHlsStream && res.hlsVariants.isNotEmpty()) {
+                            if (res.isHtmlPage && res.extractedStreams.isNotEmpty()) {
+                                val plat = res.socialPlatform ?: "Media Halaman"
+                                tvProbe.text = "$plat: ditemukan ${res.extractedStreams.size} aliran siap unduh (${DownloadUtils.formatBytes(res.totalBytes)})"
+                                tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_live))
                                 tvQualityNote.visibility = View.VISIBLE
                                 spinnerVariants.visibility = View.VISIBLE
-                                val labels = res.hlsVariants.map { it.label }
+                                val labels = res.extractedStreams.map { it.label }
                                 spinnerVariants.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
-                            } else {
+                                spinnerVariants.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                                    override fun onItemSelected(parent: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                                        val picked = res.extractedStreams.getOrNull(pos) ?: return
+                                        if (!userEditedName) etFileName.setText(picked.fileName)
+                                    }
+                                    override fun onNothingSelected(parent: AdapterView<*>?) {}
+                                }
+                                btnBrowserSniff.visibility = View.VISIBLE
+                                btnBrowserSniff.text = "Atau Buka $plat di Browser Internal"
+                            } else if (res.isHtmlPage && res.extractedStreams.isEmpty()) {
+                                val plat = res.socialPlatform ?: "Halaman Web"
+                                tvProbe.text = res.extractionNote
+                                    ?: "$plat memerlukan pemutaran di Browser Internal agar stream videonya tertangkap otomatis."
+                                tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_warn))
                                 tvQualityNote.visibility = View.GONE
                                 spinnerVariants.visibility = View.GONE
+                                btnBrowserSniff.visibility = View.VISIBLE
+                                btnBrowserSniff.text = "Tangkap di Browser Internal ($plat)"
+                            } else {
+                                val sizeStr = DownloadUtils.formatBytes(res.totalBytes)
+                                val resumeStr = if (res.supportsResume) "Mendukung Jeda & Lanjut" else "1 koneksi"
+                                val extTag = res.fileName.substringAfterLast('.', "").uppercase(Locale.ROOT).ifBlank { "FILE" }
+                                tvProbe.text = "[$extTag] $sizeStr · $resumeStr · ${res.category.label}"
+                                tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_live))
+
+                                if (res.isHlsStream && res.hlsVariants.isNotEmpty()) {
+                                    tvQualityNote.visibility = View.VISIBLE
+                                    spinnerVariants.visibility = View.VISIBLE
+                                    val labels = res.hlsVariants.map { it.label }
+                                    spinnerVariants.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
+                                } else {
+                                    tvQualityNote.visibility = View.GONE
+                                    spinnerVariants.visibility = View.GONE
+                                }
                             }
                         }.onFailure { err ->
                             tvProbe.text = "Gagal memeriksa tautan: ${err.message ?: err.javaClass.simpleName}"
                             tvProbe.setTextColor(ContextCompat.getColor(this, R.color.status_err))
+                            val plat = SocialMediaExtractor.detectSocialPlatformName(rawUrl)
+                            if (plat != null) {
+                                btnBrowserSniff.visibility = View.VISIBLE
+                                btnBrowserSniff.text = "Buka $plat di Browser Internal"
+                            }
                         }
                     }
                 }
@@ -858,44 +922,70 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             .setNeutralButton("Masuk Antrean", null)
             .setNegativeButton("Batal", null)
             .create()
+        dialogRef = dialog
 
         dialog.setOnShowListener {
-            val commitEnqueue: (String, String, UrlProbeResult?, Boolean) -> Unit = { finalUrl, chosenName, probe, startNow ->
-                val isHls = probe?.isHlsStream ?: DownloadUtils.isHlsUrlOrMime(finalUrl, null)
-                DownloadStore.createNewTask(
-                    context = this,
-                    url = finalUrl,
-                    fileName = chosenName,
-                    totalBytes = probe?.totalBytes ?: -1L,
-                    mimeType = probe?.mimeType ?: "application/octet-stream",
-                    supportsResume = probe?.supportsResume ?: false,
-                    isHlsStream = isHls,
-                    connections = chosenSegments,
-                    referer = referer,
-                    cookieHeader = cookieHeader,
-                    userAgent = userAgent,
-                    scheduledAtMs = if (startNow) scheduledStartMs else null,
-                    startImmediately = startNow
-                )
-                DownloadService.wakeupIfNeeded(this)
-                selectTab(Tab.DOWNLOADS)
-                dialog.dismiss()
-            }
+            val commitEnqueue: (String, String, Long, String, Boolean, Boolean, Boolean) -> Unit =
+                { finalUrl, chosenName, bytesTotal, mime, canResume, isHls, startNow ->
+                    DownloadStore.createNewTask(
+                        context = this,
+                        url = finalUrl,
+                        fileName = chosenName,
+                        totalBytes = bytesTotal,
+                        mimeType = mime,
+                        supportsResume = canResume,
+                        isHlsStream = isHls,
+                        connections = chosenSegments,
+                        referer = referer ?: if (lastProbeResult?.isHtmlPage == true) etUrl.text?.toString()?.trim() else null,
+                        cookieHeader = cookieHeader,
+                        userAgent = userAgent,
+                        scheduledAtMs = if (startNow) scheduledStartMs else null,
+                        startImmediately = startNow
+                    )
+                    DownloadService.wakeupIfNeeded(this)
+                    selectTab(Tab.DOWNLOADS)
+                    dialog.dismiss()
+                }
 
-            val dispatchAdd: (startImmediately: Boolean) -> Unit = { startNow ->
+            val dispatchAdd: (startImmediately: Boolean) -> Unit = dispatchAdd@{ startNow ->
                 var finalUrl = etUrl.text?.toString()?.trim().orEmpty()
                 if (!DownloadUtils.isHttpUrl(finalUrl)) {
                     Toast.makeText(this, "URL harus diawali http:// atau https://", Toast.LENGTH_SHORT).show()
                 } else {
                     val probe = lastProbeResult
-                    if (probe != null && probe.hlsVariants.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
+                    if (probe != null && probe.isHtmlPage && probe.extractedStreams.isEmpty()) {
+                        val plat = probe.socialPlatform ?: "Halaman Web"
+                        Toast.makeText(
+                            this,
+                            "Gunakan tombol 'Tangkap di Browser Internal ($plat)' agar video/berkas aslinya tertangkap!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@dispatchAdd
+                    }
+
+                    var chosenMime = probe?.mimeType ?: "application/octet-stream"
+                    var chosenSize = probe?.totalBytes ?: -1L
+                    var chosenResume = probe?.supportsResume ?: false
+                    var chosenHls = probe?.isHlsStream ?: DownloadUtils.isHlsUrlOrMime(finalUrl, null)
+                    var defaultName = probe?.fileName ?: DownloadUtils.resolveFileName(finalUrl, null, null)
+
+                    if (probe != null && probe.extractedStreams.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
+                        val selIdx = spinnerVariants.selectedItemPosition
+                        val picked = probe.extractedStreams.getOrNull(selIdx) ?: probe.extractedStreams.first()
+                        finalUrl = picked.url
+                        chosenMime = picked.mimeType
+                        chosenSize = picked.totalBytes
+                        chosenHls = picked.isHls
+                        chosenResume = true
+                        defaultName = picked.fileName
+                    } else if (probe != null && probe.hlsVariants.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
                         val selIdx = spinnerVariants.selectedItemPosition
                         if (selIdx in probe.hlsVariants.indices) {
                             finalUrl = probe.hlsVariants[selIdx].url
                         }
                     }
-                    val chosenName = etFileName.text?.toString()?.trim().orEmpty()
-                        .ifBlank { probe?.fileName ?: DownloadUtils.resolveFileName(finalUrl, null, null) }
+
+                    val chosenName = etFileName.text?.toString()?.trim().orEmpty().ifBlank { defaultName }
 
                     val duplicate = DownloadStore.findExistingTaskByUrl(finalUrl)
                     if (duplicate != null) {
@@ -913,12 +1003,12 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                                 dialog.dismiss()
                             }
                             .setNeutralButton("Unduh Salinan Baru") { _, _ ->
-                                commitEnqueue(finalUrl, chosenName, probe, startNow)
+                                commitEnqueue(finalUrl, chosenName, chosenSize, chosenMime, chosenResume, chosenHls, startNow)
                             }
                             .setNegativeButton("Batal", null)
                             .show()
                     } else {
-                        commitEnqueue(finalUrl, chosenName, probe, startNow)
+                        commitEnqueue(finalUrl, chosenName, chosenSize, chosenMime, chosenResume, chosenHls, startNow)
                     }
                 }
             }
@@ -1267,7 +1357,69 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             .show()
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    private fun openUrlInBrowserSniffer(targetUrl: String) {
+        selectTab(Tab.BROWSER)
+        etBrowserUrl.setText(targetUrl)
+        bannerWebError.visibility = View.GONE
+        webViewGrabber.loadUrl(targetUrl)
+        Toast.makeText(
+            this,
+            "Putar video atau tunggu halaman termuat, lalu ketuk Media (N) atau Pindai Link.",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    inner class SanepoSnifferBridge {
+        @JavascriptInterface
+        fun onMediaDetected(rawUrl: String?, kindLabel: String?, pageTitle: String?) {
+            val clean = SocialMediaExtractor.unescapeExtractedUrl(rawUrl.orEmpty())
+            if (!DownloadUtils.isHttpUrl(clean)) return
+            val cleanPath = clean.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+            if (cleanPath.endsWith(".ts") || cleanPath.endsWith(".m4s") || cleanPath.endsWith(".jpg") || cleanPath.endsWith(".png") || cleanPath.endsWith(".webp")) {
+                return
+            }
+            val pageRef = pageTitle?.trim()?.takeIf { it.isNotEmpty() }
+            val cookies = runCatching { CookieManager.getInstance().getCookie(clean) }.getOrNull()
+            val classified = SocialMediaExtractor.classifyNetworkRequestForGrabber(clean, null, cookies, browserUserAgent)
+            if (classified != null) {
+                val finalName = if (pageRef != null && !clean.contains(".zip", ignoreCase = true) && !clean.contains(".apk", ignoreCase = true)) {
+                    val ext = classified.fileName.substringAfterLast('.', "mp4")
+                    "${DownloadUtils.sanitizeFileName(pageRef).take(60)}.$ext"
+                } else classified.fileName
+                DownloadStore.addGrabbedMedia(
+                    classified.copy(
+                        fileName = finalName,
+                        sourceTag = kindLabel?.takeIf { it.isNotBlank() } ?: classified.sourceTag
+                    )
+                )
+            } else {
+                val isHls = DownloadUtils.isHlsUrlOrMime(clean, null)
+                val guessedName = pageRef?.let {
+                    "${DownloadUtils.sanitizeFileName(it).take(60)}.mp4"
+                } ?: DownloadUtils.resolveFileName(clean, null, "video/mp4", isHls)
+                val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(
+                    guessedName,
+                    if (isHls) "application/vnd.apple.mpegurl" else "video/mp4"
+                )
+                DownloadStore.addGrabbedMedia(
+                    GrabbedMediaItem(
+                        url = clean,
+                        fileName = guessedName,
+                        mimeType = effectiveMime,
+                        contentLength = -1L,
+                        category = DownloadUtils.classifyCategory(guessedName, effectiveMime),
+                        isHls = isHls,
+                        sourceTag = kindLabel?.takeIf { it.isNotBlank() } ?: "Video / Stream Halaman",
+                        referer = null,
+                        cookieHeader = cookies,
+                        userAgent = browserUserAgent
+                    )
+                )
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     private fun initWebViewGrabber() {
         browserInitialized = true
         browserUserAgent = HttpConnectionHelper.DEFAULT_USER_AGENT
@@ -1279,6 +1431,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             loadWithOverviewMode = true
             userAgentString = browserUserAgent
         }
+        webViewGrabber.addJavascriptInterface(SanepoSnifferBridge(), "SanepoSniffer")
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webViewGrabber, true)
 
@@ -1303,8 +1456,29 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 progressWebLoad.visibility = View.GONE
                 if (!url.isNullOrBlank()) {
                     etBrowserUrl.setText(url)
+                    injectLiveMediaSniffer(url)
                     scanDomMediaLinks(url)
                 }
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val navUrl = request?.url?.toString() ?: return false
+                if (!DownloadUtils.isHttpUrl(navUrl)) return false
+                if (DownloadUtils.isDownloadableDocumentOrMediaUrl(navUrl, allowAnyBinaryExtension = false)) {
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(navUrl) }.getOrNull()
+                    val guessedName = DownloadUtils.resolveFileName(navUrl, null, null, DownloadUtils.isHlsUrlOrMime(navUrl, null))
+                    uiHandler.post {
+                        showNewDownloadDialog(
+                            initialUrl = navUrl,
+                            initialFileName = guessedName,
+                            referer = view?.url,
+                            cookieHeader = cookies,
+                            userAgent = browserUserAgent
+                        )
+                    }
+                    return true
+                }
+                return false
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
@@ -1385,31 +1559,99 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     }
 
     private fun maybeCaptureInterceptedUrl(rawUrl: String, referer: String?, userAgent: String?) {
-        if (!DownloadUtils.isHttpUrl(rawUrl)) return
-        val cleanPath = rawUrl.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
-        if (cleanPath.endsWith(".ts")) return
-        if (!DownloadUtils.isDownloadableDocumentOrMediaUrl(rawUrl)) return
-
-        val isHls = DownloadUtils.isHlsUrlOrMime(rawUrl, null)
-        val fileName = DownloadUtils.resolveFileName(rawUrl, null, null, isHls)
-        val category = DownloadUtils.classifyCategory(fileName, null)
         val cookies = runCatching { CookieManager.getInstance().getCookie(rawUrl) }.getOrNull()
-        DownloadStore.addGrabbedMedia(
-            GrabbedMediaItem(
-                url = rawUrl,
-                fileName = fileName,
-                mimeType = StorageExportHelper.resolveEffectiveMimeType(
-                    fileName,
-                    if (isHls) "application/vnd.apple.mpegurl" else "application/octet-stream"
-                ),
-                contentLength = -1L,
-                category = category,
-                isHls = isHls,
-                referer = referer,
-                cookieHeader = cookies,
-                userAgent = userAgent
-            )
-        )
+        val item = SocialMediaExtractor.classifyNetworkRequestForGrabber(rawUrl, referer, cookies, userAgent) ?: return
+        DownloadStore.addGrabbedMedia(item)
+    }
+
+    /** Injects a lightweight passive media & SPA social feed sniffer (YouTube, Shorts, FB/IG Reels, TikTok, direct files). */
+    private fun injectLiveMediaSniffer(pageUrl: String) {
+        val js = """
+            (function(){
+              if(window.__sanepoSniffInstalled) return;
+              window.__sanepoSniffInstalled = true;
+              var seen = {};
+              var title = (document.querySelector('meta[property="og:title"]')?.content || document.title || '').slice(0, 70);
+              function report(u, lbl){
+                try{
+                  if(!u || typeof u !== 'string') return;
+                  if(u.indexOf('http://')!==0 && u.indexOf('https://')!==0) return;
+                  if(seen[u]) return;
+                  seen[u]=true;
+                  if(window.SanepoSniffer && window.SanepoSniffer.onMediaDetected){
+                    window.SanepoSniffer.onMediaDetected(u, lbl||'', title);
+                  }
+                }catch(e){}
+              }
+              function scanPayloadText(txt){
+                if(!txt || txt.length > 350000) return;
+                var rxKeys = /"(?:playable_url_quality_hd|browser_native_hd_url|playable_url|browser_native_sd_url|hd_src|sd_src|downloadAddr|playAddr|video_url|contentUrl)"\s*:\s*"(https?:[^"]+)"/g;
+                var m;
+                while((m = rxKeys.exec(txt)) !== null){
+                  report(m[1], 'Social HD/SD Video');
+                }
+                var rxExt = /"(https?(?::|:\/\/)[^"\\]+\.(?:mp4|m3u8|zip|rar|7z|apk)(?:\?[^"\\]*)?)"/gi;
+                var c = 0;
+                while((m = rxExt.exec(txt)) !== null && c < 8){
+                  report(m[1], 'Stream / Berkas Terdeteksi');
+                  c++;
+                }
+              }
+              function scanDomNow(){
+                var metas = document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"]');
+                for(var i=0;i<metas.length;i++){ report(metas[i].content, 'Meta Video'); }
+                var vids = document.querySelectorAll('video,audio,source');
+                for(var j=0;j<vids.length;j++){
+                  var s = vids[j].currentSrc || vids[j].src || '';
+                  if(s && s.indexOf('http')===0) report(s, 'Media Player');
+                }
+              }
+              document.addEventListener('loadedmetadata', function(e){
+                var el = e.target;
+                if(el && (el.currentSrc || el.src)) report(el.currentSrc || el.src, 'Video Aktif');
+              }, true);
+              document.addEventListener('play', function(e){
+                var el = e.target;
+                if(el && (el.currentSrc || el.src)) report(el.currentSrc || el.src, 'Sedang Diputar');
+              }, true);
+              if(window.fetch){
+                var origFetch = window.fetch;
+                window.fetch = function(){
+                  return origFetch.apply(this, arguments).then(function(res){
+                    try{
+                      var ct = (res.headers && res.headers.get('content-type')) || '';
+                      if(ct.indexOf('video/')===0 || ct.indexOf('audio/')===0 || ct.indexOf('mpegurl')>=0 || ct.indexOf('zip')>=0){
+                        report(res.url, 'Jaringan ('+ct.split(';')[0]+')');
+                      } else if(ct.indexOf('json')>=0 && res.clone){
+                        res.clone().text().then(scanPayloadText).catch(function(){});
+                      }
+                    }catch(e){}
+                    return res;
+                  });
+                };
+              }
+              if(window.XMLHttpRequest){
+                var origOpen = XMLHttpRequest.prototype.open;
+                var origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(m, u){ this.__sanepoUrl = u; return origOpen.apply(this, arguments); };
+                XMLHttpRequest.prototype.send = function(){
+                  this.addEventListener('load', function(){
+                    try{
+                      var u = this.responseURL || this.__sanepoUrl || '';
+                      if(u.indexOf('.m3u8')>=0 || u.indexOf('videoplayback')>=0){ report(u, 'XHR Stream'); }
+                      if((!this.responseType || this.responseType==='text') && typeof this.responseText==='string'){
+                        scanPayloadText(this.responseText);
+                      }
+                    }catch(e){}
+                  });
+                  return origSend.apply(this, arguments);
+                };
+              }
+              scanDomNow();
+              setTimeout(scanDomNow, 1500);
+            })();
+        """.trimIndent()
+        webViewGrabber.evaluateJavascript(js, null)
     }
 
     private fun scanDomMediaLinks(pageUrl: String) {
@@ -1486,9 +1728,11 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             val allItems = combined.map { u ->
                 val isHls = DownloadUtils.isHlsUrlOrMime(u, null)
                 val name = DownloadUtils.resolveFileName(u, null, null, isHls)
-                val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT).take(6)
+                val ext = DownloadUtils.extractUrlPathExtension(u).ifBlank {
+                    name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                }.take(8)
                 val cat = DownloadUtils.classifyCategory(name, null)
-                val autoCheck = DownloadUtils.isDownloadableDocumentOrMediaUrl(u)
+                val autoCheck = DownloadUtils.isDownloadableDocumentOrMediaUrl(u, allowAnyBinaryExtension = true)
                 PageLinkItem(
                     url = u,
                     fileName = name,
@@ -1513,6 +1757,23 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             val p = dp(12)
             setPadding(p, dp(8), p, dp(4))
         }
+
+        val etExtFilter = EditText(this).apply {
+            hint = "Filter ekstensi atau nama (misal: .zip, .rar, .iso, video)"
+            maxLines = 1
+            setSingleLine(true)
+            textSize = 12.5f
+            minHeight = dp(48)
+            setBackgroundResource(R.drawable.bg_input_well)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_primary))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_secondary))
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        root.addView(etExtFilter)
 
         // Filter chips strip
         val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
@@ -1550,12 +1811,12 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             layoutManager = LinearLayoutManager(this@MainActivity)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.45f).toInt()
+                (resources.displayMetrics.heightPixels * 0.42f).toInt()
             )
         }
         root.addView(rv)
 
-        var filterMode = if (allItems.any { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url) }) "FILES" else "ALL"
+        var filterMode = if (allItems.any { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url, allowAnyBinaryExtension = true) }) "FILES" else "ALL"
         var visibleList: List<PageLinkItem> = emptyList()
         var dialogRef: AlertDialog? = null
 
@@ -1567,22 +1828,45 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         val linkAdapter = PageLinkAdapter { updatePositiveButtonText() }
         rv.adapter = linkAdapter
 
-        val rebuildFilter = {
-            visibleList = when (filterMode) {
-                "FILES" -> allItems.filter { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url) }
+        val applyFilter = {
+            val q = etExtFilter.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val baseFiltered = when (filterMode) {
+                "FILES" -> allItems.filter { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url, allowAnyBinaryExtension = true) }
                 "ALL" -> allItems
                 else -> allItems.filter { it.category.name == filterMode }
             }
+            visibleList = if (q.isEmpty()) {
+                baseFiltered
+            } else {
+                baseFiltered.filter {
+                    it.fileName.lowercase(Locale.ROOT).contains(q) ||
+                        it.url.lowercase(Locale.ROOT).contains(q) ||
+                        ".${it.extension}".contains(q)
+                }
+            }
             linkAdapter.submitVisible(visibleList)
+        }
+
+        etExtFilter.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                applyFilter()
+            }
+        })
+
+        lateinit var rebuildChipsAndFilter: () -> Unit
+        rebuildChipsAndFilter = {
+            applyFilter()
             chipRow.removeAllViews()
             val filterDefs = listOf(
                 "Berkas & Media" to "FILES",
-                "Semua (${allItems.size})" to "ALL",
+                "Semua Ekstensi (${allItems.size})" to "ALL",
+                "Arsip (.zip/rar)" to DownloadCategory.ARCHIVE.name,
                 "Video" to DownloadCategory.VIDEO.name,
                 "Musik" to DownloadCategory.MUSIC.name,
                 "Dokumen" to DownloadCategory.DOCUMENT.name,
-                "Arsip" to DownloadCategory.ARCHIVE.name,
-                "APK" to DownloadCategory.PROGRAM.name
+                "APK / Program" to DownloadCategory.PROGRAM.name
             )
             for ((lbl, code) in filterDefs) {
                 val active = (filterMode == code)
@@ -1600,12 +1884,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     ).apply { marginEnd = dp(6) }
                     setOnClickListener {
                         filterMode = code
-                        visibleList = when (filterMode) {
-                            "FILES" -> allItems.filter { DownloadUtils.isDownloadableDocumentOrMediaUrl(it.url) }
-                            "ALL" -> allItems
-                            else -> allItems.filter { it.category.name == filterMode }
-                        }
-                        linkAdapter.submitVisible(visibleList)
+                        rebuildChipsAndFilter()
                     }
                 }
                 chipRow.addView(b)
@@ -1633,7 +1912,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         dialogRef = dialog
 
         dialog.setOnShowListener {
-            rebuildFilter()
+            rebuildChipsAndFilter()
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val chosenUrls = allItems.filter { it.selected }.map { it.url }
                 if (chosenUrls.isEmpty()) {

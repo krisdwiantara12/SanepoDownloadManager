@@ -5,6 +5,7 @@ import com.sanepo.download.engine.DownloadStore
 import com.sanepo.download.engine.DownloadUtils
 import com.sanepo.download.engine.HlsPlaylistParser
 import com.sanepo.download.engine.HttpConnectionHelper
+import com.sanepo.download.engine.SocialMediaExtractor
 import com.sanepo.download.engine.SpeedLimiter
 import com.sanepo.download.engine.StorageExportHelper
 import com.sanepo.download.engine.ZipArchiveHelper
@@ -24,7 +25,6 @@ class SanepoDownloadTest {
 
     @Test
     fun segmentPlannerCoversFullByteRangeAndLeavesUnknownTotalEmptyForProbing() {
-        // Unknown size (-1L) must stay empty so batch/quick downloads probe first and unlock multi-segment
         assertTrue(DownloadUtils.planSegments(-1L, requestedConnections = 8).isEmpty())
 
         val total = 10_485_763L
@@ -47,6 +47,93 @@ class SanepoDownloadTest {
     }
 
     @Test
+    fun detectsSocialPlatformsAndExtractsStreamsFromYoutubeShortsFbIgTikTokHtml() {
+        assertEquals("YouTube Shorts", SocialMediaExtractor.detectSocialPlatformName("https://youtube.com/shorts/abc12345?si=1"))
+        assertEquals("YouTube", SocialMediaExtractor.detectSocialPlatformName("https://youtu.be/abc12345"))
+        assertEquals("Facebook Reels", SocialMediaExtractor.detectSocialPlatformName("https://www.facebook.com/reel/987654321"))
+        assertEquals("Instagram Reels", SocialMediaExtractor.detectSocialPlatformName("https://www.instagram.com/reel/CxyZ123/"))
+        assertEquals("TikTok", SocialMediaExtractor.detectSocialPlatformName("https://vt.tiktok.com/ZSxxxx/"))
+        assertEquals("X / Twitter", SocialMediaExtractor.detectSocialPlatformName("https://x.com/user/status/123"))
+
+        // 1. YouTube ytInitialPlayerResponse extraction
+        val ytHtml = """
+            <html><head><title>Video Shorts Lucu</title></head><body>
+            <script>
+            var ytInitialPlayerResponse = {"videoDetails":{"title":"Video Shorts Lucu"},"streamingData":{"hlsManifestUrl":"https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8","formats":[{"itag":18,"url":"https://rr1---sn.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=18","mimeType":"video/mp4; codecs=\"avc1\"","qualityLabel":"360p","contentLength":"4500000"}]}};
+            </script></body></html>
+        """.trimIndent()
+        val ytRes = SocialMediaExtractor.extractFromHtml("https://www.youtube.com/shorts/abc12345", ytHtml)
+        assertEquals("YouTube Shorts", ytRes.platformName)
+        assertTrue(ytRes.streams.size >= 2)
+        assertTrue(ytRes.streams.any { it.isHls && it.url.endsWith("master.m3u8") })
+        assertTrue(ytRes.streams.any { !it.isHls && it.url.contains("googlevideo.com/videoplayback") && it.totalBytes == 4500000L })
+
+        // 2. Facebook & Instagram Reels embedded HD/SD JSON keys
+        val fbHtml = """
+            <meta property="og:title" content="Reels Tutorial Memasak"/>
+            <script>{"browser_native_hd_url":"https:\/\/video-cgk.xx.fbcdn.net\/v\/t66.36240-2\/hd_reel.mp4?_nc_cat=1","browser_native_sd_url":"https:\/\/video-cgk.xx.fbcdn.net\/sd_reel.mp4"}</script>
+        """.trimIndent()
+        val fbRes = SocialMediaExtractor.extractFromHtml("https://www.facebook.com/reel/12345", fbHtml)
+        assertEquals("Facebook Reels", fbRes.platformName)
+        assertEquals(2, fbRes.streams.size)
+        assertEquals("https://video-cgk.xx.fbcdn.net/v/t66.36240-2/hd_reel.mp4?_nc_cat=1", fbRes.streams[0].url)
+
+        // 3. TikTok SSR playAddr/downloadAddr extraction
+        val ttHtml = """
+            <meta property="og:title" content="TikTok Trend"/>
+            <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"downloadAddr":"https:\u002F\u002Fv16-webapp.tiktokcdn.com\u002Fvideo\u002Ftos\u002Fdl.mp4?mime_type=video_mp4"}</script>
+        """.trimIndent()
+        val ttRes = SocialMediaExtractor.extractFromHtml("https://www.tiktok.com/@user/video/777", ttHtml)
+        assertEquals("TikTok", ttRes.platformName)
+        assertEquals(1, ttRes.streams.size)
+        assertTrue(ttRes.streams[0].url.startsWith("https://v16-webapp.tiktokcdn.com/video/tos/"))
+    }
+
+    @Test
+    fun snifferCapturesSocialCdnStreamsZipAndAllBinaryExtensionsWithoutHtmlFalsePositives() {
+        // YouTube googlevideo request with mutable range parameter strips chunk bounds safely
+        val ytChunk = SocialMediaExtractor.classifyNetworkRequestForGrabber(
+            rawUrl = "https://rr2---sn.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4&clen=8200000&sparams=clen,dur&range=0-65535&rn=1",
+            referer = "https://m.youtube.com/watch?v=123",
+            cookieHeader = null,
+            userAgent = null
+        )
+        assertNotNull(ytChunk)
+        assertEquals(8200000L, ytChunk?.contentLength)
+        assertFalse(ytChunk!!.url.contains("&range="))
+
+        // TikTok CDN stream without .mp4 extension (detected via mime_type=video_mp4)
+        val ttStream = SocialMediaExtractor.classifyNetworkRequestForGrabber(
+            rawUrl = "https://v16m-default.tiktokcdn.com/abc/video/tos/obj123?mime_type=video_mp4&qs=0",
+            referer = "https://www.tiktok.com/",
+            cookieHeader = null,
+            userAgent = null
+        )
+        assertNotNull(ttStream)
+        assertEquals(DownloadCategory.VIDEO, ttStream?.category)
+
+        // Facebook thumbnail JPG ignored, real MP4 captured
+        assertNull(
+            SocialMediaExtractor.classifyNetworkRequestForGrabber(
+                "https://scontent.xx.fbcdn.net/v/t51.2885-15/thumb.jpg", null, null, null
+            )
+        )
+        assertNotNull(
+            SocialMediaExtractor.classifyNetworkRequestForGrabber(
+                "https://video.xx.fbcdn.net/v/t42.1790-2/clip.mp4?_nc_cat=1", null, null, null
+            )
+        )
+
+        // ZIP and arbitrary extensions detected; CSS/JS/PNG ignored
+        assertTrue(DownloadUtils.isDownloadableDocumentOrMediaUrl("https://cdn.site.com/files/arsip_penting.zip?dl=1"))
+        assertTrue(DownloadUtils.isDownloadableDocumentOrMediaUrl("https://cdn.site.com/builds/backup.tar.gz"))
+        assertTrue(DownloadUtils.isDownloadableDocumentOrMediaUrl("https://cdn.site.com/rom/game.nds"))
+        assertTrue(DownloadUtils.isDownloadableDocumentOrMediaUrl("https://cdn.site.com/cad/part.custombin", allowAnyBinaryExtension = true))
+        assertFalse(DownloadUtils.isDownloadableDocumentOrMediaUrl("https://cdn.site.com/styles/app.css", allowAnyBinaryExtension = true))
+        assertFalse(DownloadUtils.isDownloadableDocumentOrMediaUrl("https://www.tiktok.com/@kris.dwi", allowAnyBinaryExtension = false))
+    }
+
+    @Test
     fun dynamicSegmentStealingSplitsLargestSlowSegmentContiguouslyWithoutOverlap() {
         val doneSeg = SegmentState(index = 0, startByte = 0L, endByte = 4_999_999L, downloadedBytes = 5_000_000L)
         val slowSeg = SegmentState(index = 1, startByte = 5_000_000L, endByte = 14_999_999L, downloadedBytes = 2_000_000L)
@@ -58,14 +145,12 @@ class SanepoDownloadTest {
         assertEquals(1, victimIdx)
         assertEquals(5_000_000L, shrunkVictim.startByte)
         assertEquals(2_000_000L, shrunkVictim.downloadedBytes)
-        // Remaining 8 MB split cleanly into two 4 MB contiguous halves
         assertEquals(10_999_999L, shrunkVictim.endByte)
         assertEquals(11_000_000L, stolenTail.startByte)
         assertEquals(14_999_999L, stolenTail.endByte)
         assertEquals(0L, stolenTail.downloadedBytes)
         assertEquals(10_000_000L, shrunkVictim.lengthBytes() + stolenTail.lengthBytes())
 
-        // Tiny remaining tail (< 2 MB) should not split
         val almostDone = slowSeg.copy(downloadedBytes = 9_000_000L)
         assertNull(DownloadUtils.computeDynamicSegmentSplit(listOf(doneSeg, almostDone)))
     }
@@ -227,8 +312,8 @@ class SanepoDownloadTest {
     @Test
     fun httpContentRangeParserAndOtaManifestVerifyAccurately() {
         assertEquals(52428800L, HttpConnectionHelper.parseTotalFromContentRange("bytes 0-0/52428800"))
-        assertTrue(AppUpdateManager.isRemoteNewer("1.0.0", "v1.1.0"))
-        assertFalse(AppUpdateManager.isRemoteNewer("1.1.0", "v1.1.0"))
+        assertTrue(AppUpdateManager.isRemoteNewer("1.1.0", "v1.2.0"))
+        assertFalse(AppUpdateManager.isRemoteNewer("1.2.0", "v1.2.0"))
         assertTrue(AppUpdateManager.isValidApkHeaderAndSize(byteArrayOf(0x50, 0x4B, 0x03, 0x04), 4, 850_000L))
         assertFalse(AppUpdateManager.isValidApkHeaderAndSize("<!DO".toByteArray(), 4, 850_000L))
     }
@@ -241,7 +326,6 @@ class SanepoDownloadTest {
         val unlimitedMs = (System.nanoTime() - t0) / 1_000_000L
         assertTrue("Unlimited limiter should return fast, took ${unlimitedMs}ms", unlimitedMs < 80L)
 
-        // Cap to 50 KB/s; consuming 24 KB total must pace for >= 350ms
         limiter.setLimitKbps(50)
         val t1 = System.nanoTime()
         limiter.consume(12 * 1024)

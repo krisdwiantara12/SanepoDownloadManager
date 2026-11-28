@@ -179,8 +179,17 @@ class GrabbedMediaAdapter(
 
         fun bind(item: GrabbedMediaItem, onDownload: (GrabbedMediaItem) -> Unit) {
             tvName.text = item.fileName
-            val streamTag = if (item.isHls) "HLS Stream M3U8" else if (item.contentLength > 0L) DownloadUtils.formatBytes(item.contentLength) else item.mimeType
-            tvMeta.text = "${item.category.label} · $streamTag"
+            val streamTag = when {
+                !item.sourceTag.isNullOrBlank() && item.contentLength > 0L ->
+                    "${item.sourceTag} · ${DownloadUtils.formatBytes(item.contentLength)}"
+                !item.sourceTag.isNullOrBlank() ->
+                    item.sourceTag
+                item.isHls -> "HLS Stream M3U8"
+                item.contentLength > 0L -> DownloadUtils.formatBytes(item.contentLength)
+                else -> item.mimeType
+            }
+            val prefix = if (item.sourceTag.isNullOrBlank()) "${item.category.label} · " else ""
+            tvMeta.text = "$prefix$streamTag"
             btnDownload.setOnClickListener { onDownload(item) }
         }
     }

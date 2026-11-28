@@ -11,27 +11,82 @@ import java.util.regex.Pattern
 
 object DownloadUtils {
 
-    private val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "avi", "mov", "flv", "ts", "3gp", "m4v")
-    private val MUSIC_EXTS = setOf("mp3", "m4a", "aac", "ogg", "flac", "wav", "opus")
-    private val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub")
-    private val PROG_EXTS = setOf("apk", "apks", "xapk", "exe", "msi", "deb", "dmg", "appimage", "iso")
-    private val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz")
+    private val VIDEO_EXTS = setOf(
+        "mp4", "mkv", "webm", "avi", "mov", "flv", "ts", "3gp", "m4v",
+        "wmv", "mpg", "mpeg", "ogv", "rmvb", "vob", "m2ts", "mts"
+    )
+    private val MUSIC_EXTS = setOf(
+        "mp3", "m4a", "aac", "ogg", "flac", "wav", "opus",
+        "wma", "mid", "midi", "amr", "alac", "aiff"
+    )
+    private val DOC_EXTS = setOf(
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf",
+        "csv", "tsv", "epub", "mobi", "azw3", "djvu", "cbz", "cbr",
+        "md", "odt", "ods", "odp"
+    )
+    private val PROG_EXTS = setOf(
+        "apk", "apks", "xapk", "apkm", "exe", "msi", "deb", "rpm",
+        "dmg", "pkg", "appimage", "iso", "img", "bin", "obb", "jar", "sh", "bat"
+    )
+    private val ARCHIVE_EXTS = setOf(
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2",
+        "xz", "txz", "zst", "lz4", "lzma", "cab", "ace", "arj", "lzh"
+    )
+    private val EXTRA_DOWNLOADABLE_EXTS = setOf(
+        "torrent", "ovpn", "srt", "ass", "vtt", "sub",
+        "psd", "ai", "eps", "dwg", "dxf", "stl", "obj", "fbx", "blend",
+        "rom", "gba", "nds", "nes", "sfc", "cso", "nsp", "xci",
+        "pak", "dat", "db", "sqlite", "sql", "bak", "conf", "ini",
+        "yaml", "yml", "json", "xml", "unitypackage", "mcworld", "mcpack", "m3u8", "mpd"
+    )
+
+    private val NON_DOWNLOAD_ASSET_EXTS = setOf(
+        "html", "htm", "xhtml", "shtml", "php", "asp", "aspx", "jsp", "jspx", "cgi",
+        "do", "action", "css", "scss", "js", "mjs", "cjs", "jsx", "tsx", "map",
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif", "heic",
+        "woff", "woff2", "ttf", "otf", "eot", "wasm", "m4s", "cmfv", "cmfa"
+    )
+
+    private val COMMON_HOST_TLDS = setOf(
+        "com", "net", "org", "id", "co", "io", "ai", "app", "dev", "tv",
+        "ly", "me", "gg", "cc", "xyz", "top", "info", "biz", "edu", "gov"
+    )
 
     private val MIME_EXT_MAP = mapOf(
         "video/mp4" to "mp4",
         "video/webm" to "webm",
         "video/x-matroska" to "mkv",
+        "video/quicktime" to "mov",
+        "video/x-flv" to "flv",
+        "video/3gpp" to "3gp",
         "application/vnd.apple.mpegurl" to "mp4",
         "application/x-mpegurl" to "mp4",
         "audio/mpeg" to "mp3",
         "audio/mp4" to "m4a",
+        "audio/aac" to "aac",
         "audio/ogg" to "ogg",
         "audio/flac" to "flac",
+        "audio/wav" to "wav",
+        "audio/webm" to "webm",
         "application/pdf" to "pdf",
         "application/vnd.android.package-archive" to "apk",
         "application/zip" to "zip",
+        "application/x-zip-compressed" to "zip",
         "application/x-rar-compressed" to "rar",
-        "application/x-7z-compressed" to "7z"
+        "application/vnd.rar" to "rar",
+        "application/x-7z-compressed" to "7z",
+        "application/x-tar" to "tar",
+        "application/gzip" to "gz",
+        "application/x-bzip2" to "bz2",
+        "application/x-xz" to "xz",
+        "application/x-iso9660-image" to "iso",
+        "application/x-bittorrent" to "torrent",
+        "application/msword" to "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to "docx",
+        "application/vnd.ms-excel" to "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to "xlsx",
+        "application/vnd.ms-powerpoint" to "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" to "pptx"
     )
 
     fun isHttpUrl(raw: String?): Boolean {
@@ -44,6 +99,7 @@ object DownloadUtils {
         val cleanPath = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
         val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return cleanPath.endsWith(".m3u8") ||
+            url.lowercase(Locale.ROOT).contains(".m3u8?") ||
             mime == "application/vnd.apple.mpegurl" ||
             mime == "application/x-mpegurl"
     }
@@ -75,6 +131,19 @@ object DownloadUtils {
         }
     }
 
+    fun extractUrlPathExtension(rawUrl: String): String {
+        return try {
+            val path = URL(rawUrl).path.orEmpty().trimEnd('/')
+            val last = decodeUrlSafely(path.substringAfterLast('/', "")).lowercase(Locale.ROOT)
+            val dotIdx = last.lastIndexOf('.')
+            if (dotIdx <= 0 || dotIdx >= last.length - 1) return ""
+            val ext = last.substring(dotIdx + 1)
+            if (ext.length in 1..12 && ext.all { it.isLetterOrDigit() }) ext else ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     fun classifyCategory(fileName: String, mimeType: String? = null): DownloadCategory {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         when {
@@ -88,23 +157,80 @@ object DownloadUtils {
         return when {
             mime.startsWith("video/") || mime.contains("mpegurl") -> DownloadCategory.VIDEO
             mime.startsWith("audio/") -> DownloadCategory.MUSIC
-            mime.contains("android.package") -> DownloadCategory.PROGRAM
-            mime.contains("zip") || mime.contains("rar") || mime.contains("7z") || mime.contains("tar") -> DownloadCategory.ARCHIVE
+            mime.contains("android.package") || mime.contains("x-msdownload") || mime.contains("iso9660") -> DownloadCategory.PROGRAM
+            mime.contains("zip") || mime.contains("rar") || mime.contains("7z") || mime.contains("tar") || mime.contains("gzip") -> DownloadCategory.ARCHIVE
             mime.contains("pdf") || mime.startsWith("text/") || mime.contains("document") || mime.contains("sheet") -> DownloadCategory.DOCUMENT
             else -> DownloadCategory.OTHER
         }
     }
 
-    fun isDownloadableDocumentOrMediaUrl(rawUrl: String): Boolean {
-        val cleanPath = rawUrl.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
-        val ext = cleanPath.substringAfterLast('.', "")
-        if (ext.isEmpty() || ext.length > 8) return false
-        return VIDEO_EXTS.contains(ext) ||
-            MUSIC_EXTS.contains(ext) ||
-            DOC_EXTS.contains(ext) ||
-            PROG_EXTS.contains(ext) ||
-            ARCHIVE_EXTS.contains(ext) ||
-            ext == "m3u8"
+    fun isDownloadableDocumentOrMediaUrl(rawUrl: String, allowAnyBinaryExtension: Boolean = false): Boolean {
+        val ext = extractUrlPathExtension(rawUrl)
+        if (ext.isNotEmpty()) {
+            if (NON_DOWNLOAD_ASSET_EXTS.contains(ext)) return false
+            if (VIDEO_EXTS.contains(ext) ||
+                MUSIC_EXTS.contains(ext) ||
+                DOC_EXTS.contains(ext) ||
+                PROG_EXTS.contains(ext) ||
+                ARCHIVE_EXTS.contains(ext) ||
+                EXTRA_DOWNLOADABLE_EXTS.contains(ext)
+            ) {
+                return true
+            }
+            if (allowAnyBinaryExtension && ext.length in 1..12 && !COMMON_HOST_TLDS.contains(ext)) {
+                return true
+            }
+        }
+
+        // Also match dynamic query strings with explicit media/download parameters (TikTok/YouTube/CDNs without path extension)
+        val query = rawUrl.substringAfter('?', "").substringBefore('#').lowercase(Locale.ROOT)
+        if (query.isNotEmpty()) {
+            val mimeMatch = Regex("""(?:^|&)(?:mime|mime_type|content_type)=([^&]+)""").find(query)?.groupValues?.get(1)
+            if (mimeMatch != null) {
+                val decodedMime = decodeUrlSafely(mimeMatch).lowercase(Locale.ROOT)
+                if (decodedMime.startsWith("video/") ||
+                    decodedMime.startsWith("video_") ||
+                    decodedMime.startsWith("audio/") ||
+                    decodedMime.startsWith("audio_") ||
+                    decodedMime.contains("zip") ||
+                    decodedMime.contains("pdf") ||
+                    decodedMime.contains("android.package") ||
+                    decodedMime.contains("mpegurl")
+                ) {
+                    return true
+                }
+            }
+            if (query.contains("response-content-disposition=attachment") ||
+                Regex("""(?:^|&)(?:file|filename|dl)=[^&]+\.(?:zip|rar|7z|apk|xapk|pdf|mp4|mkv|mp3|iso|exe|tar|gz|bin)\b""").containsMatchIn(query)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun inferExtensionFromUrlOrQuery(rawUrl: String, mimeType: String?): String? {
+        val pathExt = extractUrlPathExtension(rawUrl)
+        if (pathExt.isNotEmpty() && !NON_DOWNLOAD_ASSET_EXTS.contains(pathExt) && pathExt != "m3u8") {
+            return pathExt
+        }
+        val query = rawUrl.substringAfter('?', "").substringBefore('#').lowercase(Locale.ROOT)
+        if (query.isNotEmpty()) {
+            val mimeParam = Regex("""(?:^|&)(?:mime|mime_type|content_type)=([^&]+)""").find(query)?.groupValues?.get(1)
+            if (mimeParam != null) {
+                val m = decodeUrlSafely(mimeParam).lowercase(Locale.ROOT).replace('_', '/')
+                MIME_EXT_MAP[m]?.let { return it }
+                if (m.startsWith("video/")) return "mp4"
+                if (m.startsWith("audio/")) return "m4a"
+            }
+        }
+        val cleanMime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+        if (!cleanMime.isNullOrEmpty()) {
+            MIME_EXT_MAP[cleanMime]?.let { return it }
+            if (cleanMime.startsWith("video/")) return "mp4"
+            if (cleanMime.startsWith("audio/")) return "m4a"
+        }
+        return null
     }
 
     fun resolveFileName(
@@ -114,22 +240,43 @@ object DownloadUtils {
         isHls: Boolean = false
     ): String {
         val fromHeader = extractFilenameFromContentDisposition(contentDisposition)
+        val fromQuery = extractFilenameFromQueryParams(url)
         val fromUrl = extractFilenameFromUrl(url)
-        var candidate = (fromHeader ?: fromUrl).ifBlank { "unduhan_${System.currentTimeMillis() % 100000}" }
+        var candidate = (fromHeader ?: fromQuery ?: fromUrl).ifBlank { "unduhan_${System.currentTimeMillis() % 100000}" }
         candidate = sanitizeFileName(candidate)
 
         if (isHls) {
             val base = candidate.substringBeforeLast('.', candidate).ifBlank { "video_stream" }
             val ext = candidate.substringAfterLast('.', "").lowercase(Locale.ROOT)
             candidate = if (ext == "m3u8" || ext.isEmpty() || ext.length > 5) "$base.mp4" else candidate
-        } else if (!candidate.contains('.') || candidate.substringAfterLast('.').length > 6) {
-            val mimeClean = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
-            val ext = MIME_EXT_MAP[mimeClean]
-            if (ext != null) {
-                candidate = "$candidate.$ext"
+        } else if (!candidate.contains('.') || candidate.substringAfterLast('.').length > 8) {
+            val inferred = inferExtensionFromUrlOrQuery(url, mimeType)
+            if (inferred != null) {
+                candidate = "$candidate.$inferred"
             }
         }
         return candidate
+    }
+
+    fun extractFilenameFromQueryParams(rawUrl: String): String? {
+        val query = rawUrl.substringAfter('?', "").substringBefore('#')
+        if (query.isBlank()) return null
+        val keys = listOf("title=", "filename=", "file=", "response-content-disposition=")
+        for (part in query.split('&')) {
+            val lower = part.lowercase(Locale.ROOT)
+            for (k in keys) {
+                if (lower.startsWith(k)) {
+                    val v = decodeUrlSafely(part.substring(k.length)).trim()
+                    if (k == "response-content-disposition=") {
+                        val parsedCd = extractFilenameFromContentDisposition(v)
+                        if (!parsedCd.isNullOrBlank()) return parsedCd
+                    } else if (v.isNotBlank() && v.length <= 120 && !v.contains('/')) {
+                        return v
+                    }
+                }
+            }
+        }
+        return null
     }
 
     fun extractFilenameFromContentDisposition(header: String?): String? {
@@ -158,13 +305,18 @@ object DownloadUtils {
             val parsed = URL(rawUrl)
             val path = parsed.path.orEmpty().trimEnd('/')
             val last = path.substringAfterLast('/', "")
-            if (last.isNotBlank()) decodeUrlSafely(last) else "file_${parsed.host.orEmpty().replace('.', '_')}"
+            if (last.isNotBlank() && last != "videoplayback") {
+                decodeUrlSafely(last)
+            } else {
+                val hostClean = parsed.host.orEmpty().replace('.', '_')
+                "video_$hostClean"
+            }
         } catch (_: Throwable) {
             "unduhan_${System.currentTimeMillis() % 100000}"
         }
     }
 
-    private fun decodeUrlSafely(raw: String): String {
+    fun decodeUrlSafely(raw: String): String {
         return try {
             URLDecoder.decode(raw, "UTF-8")
         } catch (_: Throwable) {
@@ -199,10 +351,6 @@ object DownloadUtils {
         return out
     }
 
-    /**
-     * Computes PC-IDM style dynamic work-stealing split for the largest remaining segment.
-     * Returns (victimIndex, Pair(updatedVictimSegment, stolenTailSegment)) or null if none qualifies.
-     */
     fun computeDynamicSegmentSplit(
         segments: List<SegmentState>,
         minRemainingToSplit: Long = 2L * 1024 * 1024,
@@ -237,7 +385,6 @@ object DownloadUtils {
         return bestIdx to (shrunkVictim to newTail)
     }
 
-    /** Expands wildcard numeric ranges like `https://host/part-[01..05].zip` or splits pasted lines into valid HTTP URLs. */
     fun expandBatchUrls(input: String, maxUrls: Int = 100): List<String> {
         val out = linkedSetOf<String>()
         val lines = input.split('\n', '\r')
