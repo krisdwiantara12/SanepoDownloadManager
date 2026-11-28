@@ -80,6 +80,7 @@ class DownloadWorkerRunner(
         pauseReasonNote = note
         pausedByUser.set(true)
         cancelled.set(true)
+        YtDlpEngine.destroyProcess(taskId)
         workerThread?.interrupt()
     }
 
@@ -87,6 +88,7 @@ class DownloadWorkerRunner(
         pauseTargetStatus = DownloadStatus.FAILED
         pausedByUser.set(true)
         cancelled.set(true)
+        YtDlpEngine.destroyProcess(taskId)
         workerThread?.interrupt()
     }
 
@@ -120,7 +122,9 @@ class DownloadWorkerRunner(
 
         try {
             current = DownloadStore.getTaskById(taskId) ?: return
-            if (current.isHlsStream) {
+            if (current.useYtDlp || YtDlpEngine.shouldRouteDirectToYtDlp(current.url)) {
+                runYtDlpDownload(current)
+            } else if (current.isHlsStream) {
                 runHlsDownload(current, partFile)
             } else {
                 runHttpSegmentedDownload(current, partFile)
@@ -234,10 +238,29 @@ class DownloadWorkerRunner(
                 if (cancelled.get()) throw InterruptedException()
                 val explicitHtmlWanted = task.fileName.lowercase().let { it.endsWith(".html") || it.endsWith(".htm") }
                 if (probe.isHtmlPage && probe.extractedStreams.isEmpty() && !explicitHtmlWanted) {
+                    if (HttpConnectionHelper.ytDlpProbeHook != null && !DownloadUtils.hasDirectBinaryOrArchiveExtension(task.url)) {
+                        runYtDlpDownload(task)
+                        return
+                    }
                     throw IllegalStateException(
                         probe.extractionNote
                             ?: "Tautan mengarah ke halaman web (${probe.socialPlatform ?: "HTML"}), bukan file langsung. Buka di Browser internal untuk menangkap video/file."
                     )
+                }
+                val matchedStream = probe.extractedStreams.firstOrNull { it.url == probe.resolvedUrl }
+                    ?: probe.extractedStreams.firstOrNull()
+                if (matchedStream?.useYtDlp == true) {
+                    val ytTask = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                        copy(
+                            url = probe.resolvedUrl,
+                            fileName = probe.fileName.ifBlank { fileName },
+                            useYtDlp = true,
+                            ytDlpFormatSelector = matchedStream.ytDlpFormatSelector,
+                            referer = matchedStream.referer ?: referer
+                        )
+                    } ?: return
+                    runYtDlpDownload(ytTask)
+                    return
                 }
                 var conns = if (probe.supportsResume && probe.totalBytes > 0L) task.requestedConnections else 1
                 if (conns > 3 && SocialMediaExtractor.isRateLimitedMediaCdnHost(probe.resolvedUrl)) {
@@ -249,8 +272,6 @@ class DownloadWorkerRunner(
                     !task.fileName.contains('.')
                 val resolvedName = if (shouldAdoptProbedName && probe.fileName.isNotBlank()) probe.fileName else task.fileName
                 val effectiveMime = StorageExportHelper.resolveEffectiveMimeType(resolvedName, probe.mimeType)
-                val matchedStream = probe.extractedStreams.firstOrNull { it.url == probe.resolvedUrl }
-                    ?: probe.extractedStreams.firstOrNull()
                 task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
                     copy(
                         url = probe.resolvedUrl,
@@ -1088,12 +1109,150 @@ class DownloadWorkerRunner(
         }
     }
 
+    private fun runYtDlpDownload(initialTask: DownloadTask) {
+        var task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+            copy(
+                useYtDlp = true,
+                status = DownloadStatus.PROBING,
+                errorMessage = null,
+                speedBytesPerSec = 0L,
+                activeConnections = 1
+            )
+        } ?: return
+
+        // Enrich filename and total estimate if metadata hasn't been probed yet
+        if (task.totalBytes <= 0L || task.fileName.startsWith("unduhan_") || !task.fileName.contains('.')) {
+            val ytProbe = runCatching {
+                YtDlpEngine.probeUrlWithYtDlp(
+                    context = context,
+                    rawUrl = task.url,
+                    referer = task.referer,
+                    cookieHeader = task.cookieHeader,
+                    userAgent = task.userAgent
+                )
+            }.getOrNull()
+            if (cancelled.get()) throw InterruptedException()
+            if (ytProbe != null) {
+                val desiredExt = if (task.ytDlpFormatSelector == YtDlpEngine.SELECTOR_AUDIO_MP3) "mp3" else null
+                val nextName = if (desiredExt != null) {
+                    ytProbe.fileName.substringBeforeLast('.', ytProbe.fileName) + ".$desiredExt"
+                } else {
+                    ytProbe.fileName
+                }
+                val nextMime = StorageExportHelper.resolveEffectiveMimeType(nextName, ytProbe.mimeType)
+                task = DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                    copy(
+                        fileName = nextName.ifBlank { fileName },
+                        mimeType = nextMime,
+                        category = DownloadUtils.classifyCategory(nextName.ifBlank { fileName }, nextMime),
+                        totalBytes = if (ytProbe.totalBytes > 0L) ytProbe.totalBytes else totalBytes,
+                        status = DownloadStatus.DOWNLOADING
+                    )
+                } ?: return
+            } else {
+                task = DownloadStore.mutateTask(taskId, saveToDisk = false, forceUi = true) {
+                    copy(status = DownloadStatus.DOWNLOADING)
+                } ?: return
+            }
+        } else {
+            task = DownloadStore.mutateTask(taskId, saveToDisk = false, forceUi = true) {
+                copy(status = DownloadStatus.DOWNLOADING)
+            } ?: return
+        }
+
+        val workDir = StorageExportHelper.ytDlpWorkDir(context, taskId)
+        var lastTickMs = 0L
+        try {
+            val outputFile = YtDlpEngine.executeDownload(
+                context = context,
+                taskId = taskId,
+                url = task.url,
+                referer = task.referer,
+                cookieHeader = task.cookieHeader,
+                userAgent = task.userAgent,
+                formatSelector = task.ytDlpFormatSelector,
+                workDir = workDir
+            ) { metrics ->
+                if (cancelled.get()) return@executeDownload
+                val now = System.currentTimeMillis()
+                if (!metrics.isMergingPhase && now - lastTickMs < 320L) return@executeDownload
+                lastTickMs = now
+                DownloadStore.mutateTask(taskId, saveToDisk = false, forceUi = metrics.isMergingPhase) {
+                    val effectiveTotal = when {
+                        metrics.totalBytes > 0L -> metrics.totalBytes
+                        totalBytes > 0L -> totalBytes
+                        else -> 100L
+                    }
+                    val effectiveDone = when {
+                        metrics.downloadedBytes > 0L -> metrics.downloadedBytes
+                        metrics.percent >= 0f -> ((effectiveTotal * (metrics.percent / 100.0)).toLong()).coerceIn(0L, effectiveTotal)
+                        else -> downloadedBytes
+                    }
+                    val visualSeg = SegmentState(
+                        index = 0,
+                        startByte = 0L,
+                        endByte = maxOf(0L, effectiveTotal - 1L),
+                        downloadedBytes = effectiveDone,
+                        active = !metrics.isMergingPhase
+                    )
+                    copy(
+                        totalBytes = if (metrics.totalBytes > 0L) metrics.totalBytes else totalBytes,
+                        downloadedBytes = effectiveDone,
+                        speedBytesPerSec = if (metrics.isMergingPhase) 0L else metrics.speedBytesPerSec,
+                        etaSeconds = if (metrics.isMergingPhase) 0L else metrics.etaSeconds,
+                        activeConnections = if (metrics.isMergingPhase) 0 else 1,
+                        status = if (metrics.isMergingPhase) DownloadStatus.ASSEMBLING else DownloadStatus.DOWNLOADING,
+                        segments = listOf(visualSeg)
+                    )
+                }
+            }
+
+            if (cancelled.get()) {
+                DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                    copy(
+                        status = pauseTargetStatus,
+                        errorMessage = pauseReasonNote,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = -1L,
+                        activeConnections = 0
+                    )
+                }
+                return
+            }
+
+            val actualExt = outputFile.extension.lowercase(java.util.Locale.ROOT).ifBlank { "mp4" }
+            val latest = DownloadStore.getTaskById(taskId) ?: task
+            val baseTitle = latest.fileName.substringBeforeLast('.', latest.fileName).ifBlank { "video_media" }
+            val finalName = DownloadUtils.sanitizeFileName("$baseTitle.$actualExt")
+            val finalMime = StorageExportHelper.resolveEffectiveMimeType(finalName, latest.mimeType)
+            val finalCat = DownloadUtils.classifyCategory(finalName, finalMime)
+            DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+                copy(fileName = finalName, mimeType = finalMime, category = finalCat)
+            }
+            finalizeAndPublish(latest.copy(fileName = finalName, mimeType = finalMime, category = finalCat), outputFile)
+            workDir.deleteRecursively()
+        } finally {
+            if (!pausedByUser.get() && !cancelled.get()) {
+                runCatching {
+                    val current = DownloadStore.getTaskById(taskId)
+                    if (current?.status == DownloadStatus.COMPLETED) {
+                        workDir.deleteRecursively()
+                    }
+                }
+            }
+        }
+    }
+
     private fun buildFriendlyError(t: Throwable): String {
         val msg = t.message.orEmpty()
         return when {
             t is InsufficientStorageException -> msg
+            msg.contains("Sign in to confirm", ignoreCase = true) ||
+                msg.contains("not a bot", ignoreCase = true) ||
+                msg.contains("cookies", ignoreCase = true) ->
+                "Server meminta verifikasi sesi akun. Buka situs di Browser Internal lalu login, atau ketuk Perbarui Inti yt-dlp di tab Pengaturan."
             msg.contains("403") || msg.contains("401") || msg.contains("410") ->
-                "$msg. Ketuk 'Perbarui Link' untuk menyegarkan alamat unduhan tanpa mengulang dari 0%."
+                "$msg. Ketuk 'Perbarui Link' untuk menyegarkan alamat unduhan tanpa mengulang dari 0%, atau aktifkan sesi login di Browser Internal."
             msg.contains("UnknownHost", ignoreCase = true) || msg.contains("ConnectException", ignoreCase = true) ->
                 "Koneksi terputus ($msg). Periksa internet lalu ketuk Lanjut."
             else -> msg.ifBlank { t.javaClass.simpleName }

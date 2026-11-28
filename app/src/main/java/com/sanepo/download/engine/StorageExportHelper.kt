@@ -34,15 +34,35 @@ object StorageExportHelper {
         return File(partsDirectory(context), "$taskId.sdm.part")
     }
 
+    fun ytDlpWorkDir(context: Context, taskId: String): File {
+        return File(partsDirectory(context), "ytdlp_$taskId").apply { mkdirs() }
+    }
+
+    fun deleteTaskTempArtifacts(context: Context, taskId: String, partFilePath: String) {
+        if (partFilePath.isNotBlank()) {
+            runCatching { File(partFilePath).delete() }
+        }
+        runCatching {
+            val dir = File(partsDirectory(context), "ytdlp_$taskId")
+            if (dir.exists()) dir.deleteRecursively()
+        }
+    }
+
     fun cleanupOrphanPartFiles(context: Context, validTaskIds: Set<String>) {
         try {
             val dir = partsDirectory(context)
             val files = dir.listFiles() ?: return
             for (f in files) {
-                if (!f.isFile || !f.name.endsWith(".sdm.part")) continue
-                val idPart = f.name.removeSuffix(".sdm.part")
-                if (!validTaskIds.contains(idPart)) {
-                    f.delete()
+                if (f.isFile && f.name.endsWith(".sdm.part")) {
+                    val idPart = f.name.removeSuffix(".sdm.part")
+                    if (!validTaskIds.contains(idPart)) {
+                        f.delete()
+                    }
+                } else if (f.isDirectory && f.name.startsWith("ytdlp_")) {
+                    val idPart = f.name.removePrefix("ytdlp_")
+                    if (!validTaskIds.contains(idPart)) {
+                        f.deleteRecursively()
+                    }
                 }
             }
         } catch (_: Throwable) {

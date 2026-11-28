@@ -95,6 +95,11 @@ object DownloadUtils {
         return trimmed.startsWith("http://") || trimmed.startsWith("https://")
     }
 
+    fun hasDirectBinaryOrArchiveExtension(rawUrl: String): Boolean {
+        val ext = extractUrlPathExtension(rawUrl)
+        return ext in DOC_EXTS || ext in PROG_EXTS || ext in ARCHIVE_EXTS || ext == "torrent"
+    }
+
     fun isHlsUrlOrMime(url: String, mimeType: String?): Boolean {
         val cleanPath = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
         val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()

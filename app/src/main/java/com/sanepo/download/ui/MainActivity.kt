@@ -60,6 +60,7 @@ import com.sanepo.download.engine.DownloadUtils
 import com.sanepo.download.engine.HttpConnectionHelper
 import com.sanepo.download.engine.SocialMediaExtractor
 import com.sanepo.download.engine.StorageExportHelper
+import com.sanepo.download.engine.YtDlpEngine
 import com.sanepo.download.engine.ZipArchiveHelper
 import com.sanepo.download.model.DownloadCategory
 import com.sanepo.download.model.DownloadSortMode
@@ -153,6 +154,10 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private lateinit var btnClearStopSchedule: Button
     private lateinit var btnImportTxt: Button
     private lateinit var btnExportTxt: Button
+    private lateinit var tvYtDlpVersionStatus: TextView
+    private lateinit var btnUpdateYtDlpStable: Button
+    private lateinit var btnUpdateYtDlpNightly: Button
+    private var ytDlpVersionChecked = false
 
     private lateinit var tabViews: Map<Tab, Triple<View, ImageView, TextView>>
 
@@ -370,18 +375,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             emptyDownloadsState.visibility = View.GONE
         }
 
-        val mediaCount = grabbedMedia.size
-        tvGrabberCount.text = if (mediaCount > 0) {
-            "Terdeteksi $mediaCount media siap unduh"
-        } else {
-            "Putar media atau ketuk Pindai Link halaman"
-        }
-        btnOpenGrabbedList.isEnabled = mediaCount > 0
-        btnOpenGrabbedList.text = "Media ($mediaCount)"
-        btnOpenGrabbedList.setBackgroundResource(if (mediaCount > 0) R.drawable.bg_accent_btn else R.drawable.bg_keycap_btn)
-        btnOpenGrabbedList.setTextColor(
-            ContextCompat.getColor(this, if (mediaCount > 0) R.color.ink_on_accent else R.color.ink_primary)
-        )
+        refreshGrabberTrayControls(grabbedMedia)
 
         renderSettingsAndCategoryStats(tasks, settings)
     }
@@ -434,6 +428,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         btnClearStopSchedule = findViewById(R.id.btnClearStopSchedule)
         btnImportTxt = findViewById(R.id.btnImportTxt)
         btnExportTxt = findViewById(R.id.btnExportTxt)
+        tvYtDlpVersionStatus = findViewById(R.id.tvYtDlpVersionStatus)
+        btnUpdateYtDlpStable = findViewById(R.id.btnUpdateYtDlpStable)
+        btnUpdateYtDlpNightly = findViewById(R.id.btnUpdateYtDlpNightly)
 
         tabViews = mapOf(
             Tab.DOWNLOADS to Triple(findViewById(R.id.tabDownloads), findViewById(R.id.ivTabDownloads), findViewById(R.id.tvTabDownloads)),
@@ -718,10 +715,59 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 .setNegativeButton("Batal", null)
                 .show()
         }
+        btnUpdateYtDlpStable.setOnClickListener { triggerYtDlpCoreUpdate(useNightly = false) }
+        btnUpdateYtDlpNightly.setOnClickListener { triggerYtDlpCoreUpdate(useNightly = true) }
 
         for ((tab, triple) in tabViews) {
             triple.first.setOnClickListener { selectTab(tab) }
         }
+    }
+
+    private fun triggerYtDlpCoreUpdate(useNightly: Boolean) {
+        btnUpdateYtDlpStable.isEnabled = false
+        btnUpdateYtDlpNightly.isEnabled = false
+        val chLabel = if (useNightly) "Nightly" else "Stabil"
+        tvYtDlpVersionStatus.text = "Mengunduh pembaruan yt-dlp ($chLabel)..."
+        probeExecutor.execute {
+            val outcome = runCatching { YtDlpEngine.updateCore(this, useNightly = useNightly) }
+            uiHandler.post {
+                btnUpdateYtDlpStable.isEnabled = true
+                btnUpdateYtDlpNightly.isEnabled = true
+                outcome.onSuccess { res ->
+                    val statusMsg = when {
+                        res.updated -> "Diperbarui ke yt-dlp ${res.versionLabel} ($chLabel)"
+                        res.alreadyLatest -> "Sudah versi terbaru (${res.versionLabel})"
+                        else -> "Status: ${res.versionLabel}"
+                    }
+                    tvYtDlpVersionStatus.text = "$statusMsg · QuickJS + FFmpeg"
+                    Toast.makeText(this, statusMsg, Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    tvYtDlpVersionStatus.text = "Gagal update yt-dlp: ${err.message ?: err.javaClass.simpleName}"
+                    Toast.makeText(this, "Gagal update yt-dlp: ${err.message ?: "Periksa koneksi"}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun refreshGrabberTrayControls(grabbedMedia: List<GrabbedMediaItem> = DownloadStore.getGrabbedMedia()) {
+        val mediaCount = grabbedMedia.size
+        val pageSupported = YtDlpEngine.shouldRouteDirectToYtDlp(currentBrowserPageUrl.orEmpty())
+        tvGrabberCount.text = when {
+            mediaCount > 0 -> "Terdeteksi $mediaCount media siap unduh"
+            pageSupported -> "Halaman video didukung yt-dlp + QuickJS + FFmpeg"
+            else -> "Putar media atau ketuk Pindai Link halaman"
+        }
+        val activeReady = mediaCount > 0 || pageSupported
+        btnOpenGrabbedList.isEnabled = activeReady
+        btnOpenGrabbedList.text = when {
+            mediaCount > 0 -> "Media ($mediaCount)"
+            pageSupported -> "Unduh yt-dlp"
+            else -> "Media (0)"
+        }
+        btnOpenGrabbedList.setBackgroundResource(if (activeReady) R.drawable.bg_accent_btn else R.drawable.bg_keycap_btn)
+        btnOpenGrabbedList.setTextColor(
+            ContextCompat.getColor(this, if (activeReady) R.color.ink_on_accent else R.color.ink_primary)
+        )
     }
 
     private fun notifyServiceSettingsChanged() {
@@ -741,6 +787,16 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
         if (tab == Tab.BROWSER && !browserInitialized) {
             initWebViewGrabber()
+        }
+        if (tab == Tab.CATEGORIES && !ytDlpVersionChecked) {
+            ytDlpVersionChecked = true
+            tvYtDlpVersionStatus.text = "Memeriksa versi yt-dlp + QuickJS + FFmpeg..."
+            probeExecutor.execute {
+                val ver = YtDlpEngine.getInstalledVersion(this)
+                uiHandler.post {
+                    tvYtDlpVersionStatus.text = "Versi aktif: yt-dlp $ver · QuickJS + FFmpeg"
+                }
+            }
         }
         syncWebViewLifecycle()
 
@@ -931,10 +987,13 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 btnProbe.isEnabled = false
                 btnBrowserSniff.visibility = View.GONE
                 val platformHint = SocialMediaExtractor.detectSocialPlatformName(rawUrl)
-                tvProbe.text = if (platformHint != null) {
-                    "Mendeteksi aliran video $platformHint..."
-                } else {
-                    "Memeriksa tipe berkas, ekstensi, ukuran & dukungan jeda..."
+                tvProbe.text = when {
+                    YtDlpEngine.shouldRouteDirectToYtDlp(rawUrl) ->
+                        "Mengekstrak format ${platformHint ?: "video"} via yt-dlp + QuickJS..."
+                    platformHint != null ->
+                        "Mendeteksi aliran video $platformHint..."
+                    else ->
+                        "Memeriksa tipe berkas, ekstensi, ukuran & dukungan jeda..."
                 }
                 tvProbe.setTextColor(ContextCompat.getColor(this, R.color.accent_ink))
                 probeExecutor.execute {
@@ -1042,6 +1101,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     var defaultName = probe?.fileName ?: DownloadUtils.resolveFileName(finalUrl, null, null)
                     var chosenUa = userAgent
                     var chosenReferer = referer ?: if (probe?.isHtmlPage == true) finalUrl else null
+                    var chosenUseYtDlp = YtDlpEngine.shouldRouteDirectToYtDlp(finalUrl)
+                    var chosenYtDlpFormat: String? = null
 
                     if (probe != null && probe.extractedStreams.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
                         val selIdx = spinnerVariants.selectedItemPosition
@@ -1054,6 +1115,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                         defaultName = picked.fileName
                         chosenUa = picked.userAgent ?: chosenUa
                         chosenReferer = picked.referer ?: chosenReferer
+                        chosenUseYtDlp = picked.useYtDlp || YtDlpEngine.shouldRouteDirectToYtDlp(picked.url)
+                        chosenYtDlpFormat = picked.ytDlpFormatSelector
                     } else if (probe != null && probe.hlsVariants.isNotEmpty() && spinnerVariants.visibility == View.VISIBLE) {
                         val selIdx = spinnerVariants.selectedItemPosition
                         if (selIdx in probe.hlsVariants.indices) {
@@ -1064,7 +1127,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                     val chosenName = etFileName.text?.toString()?.trim().orEmpty().ifBlank { defaultName }
 
                     val duplicate = DownloadStore.findExistingTaskByUrl(finalUrl)
-                    if (duplicate != null) {
+                    if (duplicate != null && !chosenUseYtDlp) {
                         AlertDialog.Builder(this)
                             .setTitle("Tautan Sudah Ada di Daftar")
                             .setMessage("Berkas '${duplicate.fileName}' (${duplicate.status.label}) dengan URL yang sama sudah tercatat.")
@@ -1092,7 +1155,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                                     cookieHeader = cookieHeader,
                                     userAgent = chosenUa,
                                     scheduledAtMs = if (startNow) scheduledStartMs else null,
-                                    startImmediately = startNow
+                                    startImmediately = startNow,
+                                    useYtDlp = chosenUseYtDlp,
+                                    ytDlpFormatSelector = chosenYtDlpFormat
                                 )
                                 DownloadService.wakeupIfNeeded(this)
                                 selectTab(Tab.DOWNLOADS)
@@ -1114,7 +1179,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                             cookieHeader = cookieHeader,
                             userAgent = chosenUa,
                             scheduledAtMs = if (startNow) scheduledStartMs else null,
-                            startImmediately = startNow
+                            startImmediately = startNow,
+                            useYtDlp = chosenUseYtDlp,
+                            ytDlpFormatSelector = chosenYtDlpFormat
                         )
                         DownloadService.wakeupIfNeeded(this)
                         selectTab(Tab.DOWNLOADS)
@@ -1649,6 +1716,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 if (!url.isNullOrBlank()) {
                     currentBrowserPageUrl = url
                     etBrowserUrl.setText(url)
+                    refreshGrabberTrayControls()
                 }
             }
 
@@ -1657,6 +1725,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 if (!url.isNullOrBlank()) {
                     currentBrowserPageUrl = url
                     etBrowserUrl.setText(url)
+                    refreshGrabberTrayControls()
                     injectLiveMediaSniffer(url)
                     scanDomMediaLinks(url)
                 }
@@ -2169,7 +2238,20 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
     private fun showGrabbedMediaModal() {
         val items = DownloadStore.getGrabbedMedia()
-        if (items.isEmpty()) return
+        val activePageUrl = currentBrowserPageUrl.orEmpty()
+        val pageSupportedByYtDlp = YtDlpEngine.shouldRouteDirectToYtDlp(activePageUrl)
+        if (items.isEmpty()) {
+            if (pageSupportedByYtDlp) {
+                val ck = runCatching { CookieManager.getInstance().getCookie(activePageUrl) }.getOrNull()
+                showNewDownloadDialog(
+                    initialUrl = activePageUrl,
+                    referer = activePageUrl,
+                    cookieHeader = ck,
+                    userAgent = browserUserAgent
+                )
+            }
+            return
+        }
         val rv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
             val pad = dp(12)
@@ -2197,12 +2279,23 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         rv.adapter = adapter
         adapter.submitList(items)
 
-        dialog = AlertDialog.Builder(this)
+        val builder = AlertDialog.Builder(this)
             .setTitle("Media & Berkas Terdeteksi (${items.size})")
             .setView(rv)
             .setNeutralButton("Bersihkan") { _, _ -> DownloadStore.clearGrabbedMedia() }
             .setNegativeButton("Tutup", null)
-            .create()
+        if (pageSupportedByYtDlp) {
+            builder.setPositiveButton("Unduh Halaman (yt-dlp)") { _, _ ->
+                val ck = runCatching { CookieManager.getInstance().getCookie(activePageUrl) }.getOrNull()
+                showNewDownloadDialog(
+                    initialUrl = activePageUrl,
+                    referer = activePageUrl,
+                    cookieHeader = ck,
+                    userAgent = browserUserAgent
+                )
+            }
+        }
+        dialog = builder.create()
         dialog.show()
     }
 

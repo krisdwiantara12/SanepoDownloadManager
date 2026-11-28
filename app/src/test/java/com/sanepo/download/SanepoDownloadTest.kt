@@ -8,6 +8,7 @@ import com.sanepo.download.engine.HttpConnectionHelper
 import com.sanepo.download.engine.SocialMediaExtractor
 import com.sanepo.download.engine.SpeedLimiter
 import com.sanepo.download.engine.StorageExportHelper
+import com.sanepo.download.engine.YtDlpEngine
 import com.sanepo.download.engine.ZipArchiveHelper
 import com.sanepo.download.model.DownloadCategory
 import com.sanepo.download.model.DownloadStatus
@@ -433,5 +434,65 @@ class SanepoDownloadTest {
         assertFalse(cleanLong.contains(';'))
         assertFalse(cleanLong.contains('#'))
         assertFalse(cleanLong.contains('%'))
+    }
+
+    @Test
+    fun ytDlpRoutingCookieFileProgressParserAndStoreRoundTrip() {
+        assertTrue(YtDlpEngine.shouldRouteDirectToYtDlp("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertTrue(YtDlpEngine.shouldRouteDirectToYtDlp("https://youtube.com/shorts/abcDEF_12-3"))
+        assertTrue(YtDlpEngine.shouldRouteDirectToYtDlp("https://youtu.be/9bZkp7q19f0"))
+        assertTrue(YtDlpEngine.shouldRouteDirectToYtDlp("https://www.tiktok.com/@user/video/123456"))
+        assertTrue(YtDlpEngine.shouldRouteDirectToYtDlp("https://www.instagram.com/reel/CxYZ123/"))
+        assertTrue(YtDlpEngine.shouldRouteDirectToYtDlp("https://www.facebook.com/reel/987654321"))
+        assertFalse(YtDlpEngine.shouldRouteDirectToYtDlp("https://example.com/archive/build-1.5.zip"))
+        assertFalse(YtDlpEngine.shouldRouteDirectToYtDlp("https://example.com/app/release.apk"))
+        assertFalse(YtDlpEngine.shouldRouteDirectToYtDlp("https://rr1---sn-42u.googlevideo.com/videoplayback?itag=18"))
+
+        assertTrue(DownloadUtils.hasDirectBinaryOrArchiveExtension("https://cdn.site/files/bundle.zip?token=1"))
+        assertFalse(DownloadUtils.hasDirectBinaryOrArchiveExtension("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        val netscape = YtDlpEngine.buildNetscapeCookiesText(
+            listOf(
+                "https://www.youtube.com/watch?v=123" to "PREF=tz=Asia.Jakarta; SID=abc123def",
+                "https://www.youtube.com/watch?v=123" to "SID=updated999"
+            )
+        )
+        assertTrue(netscape.startsWith("# Netscape HTTP Cookie File"))
+        assertTrue(netscape.contains("youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ttz=Asia.Jakarta"))
+        assertTrue(netscape.contains("youtube.com\tTRUE\t/\tTRUE\t0\tSID\tupdated999"))
+        assertFalse(netscape.contains("abc123def"))
+
+        val dlMetrics = YtDlpEngine.parseYtDlpProgressLine(
+            "[download]  50.0% of ~ 100.00MiB at   4.00MiB/s ETA 00:12",
+            fallbackPercent = 0f,
+            fallbackEtaSec = -1L
+        )
+        assertEquals(50.0f, dlMetrics.percent, 0.01f)
+        assertEquals(100L * 1024L * 1024L, dlMetrics.totalBytes)
+        assertEquals(50L * 1024L * 1024L, dlMetrics.downloadedBytes)
+        assertEquals(4L * 1024L * 1024L, dlMetrics.speedBytesPerSec)
+        assertEquals(12L, dlMetrics.etaSeconds)
+        assertFalse(dlMetrics.isMergingPhase)
+
+        val mergeMetrics = YtDlpEngine.parseYtDlpProgressLine(
+            "[Merger] Merging formats into \"/tmp/output.mp4\"",
+            fallbackPercent = 100f,
+            fallbackEtaSec = 0L
+        )
+        assertTrue(mergeMetrics.isMergingPhase)
+
+        val origTask = DownloadTask(
+            id = "yt998877",
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            fileName = "Sample.mp4",
+            mimeType = "video/mp4",
+            category = DownloadCategory.VIDEO,
+            useYtDlp = true,
+            ytDlpFormatSelector = YtDlpEngine.buildFormatSelectorForMaxHeight(1080)
+        )
+        val decoded = DownloadStore.decodeTaskJson(DownloadStore.encodeTaskJson(origTask))
+        assertNotNull(decoded)
+        assertTrue(decoded!!.useYtDlp)
+        assertEquals(origTask.ytDlpFormatSelector, decoded.ytDlpFormatSelector)
     }
 }

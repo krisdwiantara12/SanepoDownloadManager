@@ -63,6 +63,8 @@ data class DownloadTask(
     val etaSeconds: Long = -1L,
     val supportsResume: Boolean = false,
     val isHlsStream: Boolean = false,
+    val useYtDlp: Boolean = false,
+    val ytDlpFormatSelector: String? = null,
     val hlsCompletedChunks: Int = 0,
     val requestedConnections: Int = 8,
     val activeConnections: Int = 0,
@@ -139,7 +141,9 @@ data class ExtractedMediaStream(
     val isHls: Boolean = false,
     val hasAudioTrack: Boolean = true,
     val userAgent: String? = null,
-    val referer: String? = null
+    val referer: String? = null,
+    val useYtDlp: Boolean = false,
+    val ytDlpFormatSelector: String? = null
 )
 
 data class UrlProbeResult(

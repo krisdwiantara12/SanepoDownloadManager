@@ -22,6 +22,10 @@ object HttpConnectionHelper {
     @Volatile
     var cookieLookup: ((String) -> String?)? = null
 
+    /** Optional hook populated by SanepoDmApp for native yt-dlp extraction across 1000+ sites. */
+    @Volatile
+    var ytDlpProbeHook: ((String, String?, String?, String?) -> UrlProbeResult?)? = null
+
     private val AD_OR_POPUP_HOSTS = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
         "popads.net", "popcash.net", "propellerads.com", "adsterra.com", "exoclick.com",
@@ -258,7 +262,15 @@ object HttpConnectionHelper {
     ): UrlProbeResult {
         val cleanUrl = normalizeRequestUrl(rawUrl)
 
-        // Direct YouTube / YouTube Shorts extraction via multi-client Innertube + verified URL check
+        // Primary yt-dlp extraction for YouTube, Shorts, TikTok, IG, FB, X, Reddit, etc.
+        if (YtDlpEngine.shouldRouteDirectToYtDlp(cleanUrl)) {
+            val hookResult = runCatching {
+                ytDlpProbeHook?.invoke(cleanUrl, referer, cookieHeader, userAgent)
+            }.getOrNull()
+            if (hookResult != null) return hookResult
+        }
+
+        // Direct YouTube / YouTube Shorts fallback via multi-client Innertube if yt-dlp hook unavailable
         val ytVideoId = SocialMediaExtractor.extractYoutubeVideoId(cleanUrl)
         if (ytVideoId != null) {
             val ytProbe = probeYoutubeVideo(cleanUrl, ytVideoId, referer, cookieHeader)
@@ -362,6 +374,12 @@ object HttpConnectionHelper {
                 conn.disconnect()
                 conn = null
             } else if (code >= 400) {
+                if (!DownloadUtils.hasDirectBinaryOrArchiveExtension(cleanUrl)) {
+                    val hookResult = runCatching {
+                        ytDlpProbeHook?.invoke(cleanUrl, referer, cookieHeader, userAgent)
+                    }.getOrNull()
+                    if (hookResult != null) return hookResult
+                }
                 throw IllegalStateException("Server merespons HTTP $code")
             }
         } finally {
@@ -422,6 +440,14 @@ object HttpConnectionHelper {
                 } catch (_: Throwable) {
                 } finally {
                     streamConn?.disconnect()
+                }
+            }
+            if (extracted.streams.isEmpty() && !DownloadUtils.hasDirectBinaryOrArchiveExtension(resolvedUrl)) {
+                val ytRescue = runCatching {
+                    ytDlpProbeHook?.invoke(resolvedUrl, referer, cookieHeader, effectiveUa)
+                }.getOrNull()
+                if (ytRescue != null && ytRescue.extractedStreams.isNotEmpty()) {
+                    return ytRescue
                 }
             }
             return UrlProbeResult(

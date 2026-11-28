@@ -5,6 +5,7 @@ import android.content.Context
 import android.webkit.CookieManager
 import androidx.appcompat.app.AppCompatDelegate
 import com.sanepo.download.engine.HttpConnectionHelper
+import com.sanepo.download.engine.YtDlpEngine
 
 class SanepoDmApp : Application() {
 
@@ -32,6 +33,9 @@ class SanepoDmApp : Application() {
         super.onCreate()
         HttpConnectionHelper.cookieLookup = { url ->
             runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        }
+        HttpConnectionHelper.ytDlpProbeHook = { url, ref, ck, ua ->
+            YtDlpEngine.probeUrlWithYtDlp(applicationContext, url, ref, ck, ua)
         }
         AppCompatDelegate.setDefaultNightMode(
             if (isDarkModePreferred(this)) AppCompatDelegate.MODE_NIGHT_YES

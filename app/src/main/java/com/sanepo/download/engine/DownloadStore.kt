@@ -162,7 +162,9 @@ object DownloadStore {
         cookieHeader: String? = null,
         userAgent: String? = null,
         scheduledAtMs: Long? = null,
-        startImmediately: Boolean = true
+        startImmediately: Boolean = true,
+        useYtDlp: Boolean = false,
+        ytDlpFormatSelector: String? = null
     ): DownloadTask {
         init(context)
         val cleanName = DownloadUtils.sanitizeFileName(fileName)
@@ -172,7 +174,7 @@ object DownloadStore {
         val partFile = StorageExportHelper.allocatePartFile(context, taskId)
         val conns = connections.coerceIn(1, 16)
         val plannedSegments = when {
-            isHlsStream -> emptyList()
+            isHlsStream || useYtDlp -> emptyList()
             totalBytes > 0L && supportsResume -> DownloadUtils.planSegments(totalBytes, conns)
             totalBytes > 0L -> DownloadUtils.planSegments(totalBytes, 1)
             else -> emptyList()
@@ -194,6 +196,8 @@ object DownloadStore {
             totalBytes = totalBytes,
             supportsResume = supportsResume,
             isHlsStream = isHlsStream,
+            useYtDlp = useYtDlp,
+            ytDlpFormatSelector = ytDlpFormatSelector?.ifBlank { null },
             requestedConnections = conns,
             segments = plannedSegments,
             status = initialStatus,
@@ -239,6 +243,7 @@ object DownloadStore {
                     totalBytes = -1L,
                     supportsResume = false,
                     isHlsStream = isHls,
+                    useYtDlp = YtDlpEngine.shouldRouteDirectToYtDlp(url),
                     requestedConnections = cleanConns,
                     segments = emptyList(),
                     status = DownloadStatus.QUEUED,
@@ -293,7 +298,9 @@ object DownloadStore {
         val ctx = appContext
         if (removed != null) {
             diskIoExecutor.execute {
-                if (removed.partFilePath.isNotBlank()) {
+                if (ctx != null) {
+                    StorageExportHelper.deleteTaskTempArtifacts(ctx, removed.id, removed.partFilePath)
+                } else if (removed.partFilePath.isNotBlank()) {
                     runCatching { File(removed.partFilePath).delete() }
                 }
                 if (deletePartAndFile && ctx != null && !removed.outputUriOrPath.isNullOrBlank()) {
@@ -315,12 +322,12 @@ object DownloadStore {
     }
 
     fun clearFailed() {
-        val removedParts = mutableListOf<String>()
+        val removedTasks = mutableListOf<Pair<String, String>>()
         synchronized(writeLock) {
             val keep = mutableListOf<DownloadTask>()
             for (t in tasks) {
                 if (t.status == DownloadStatus.FAILED) {
-                    if (t.partFilePath.isNotBlank()) removedParts.add(t.partFilePath)
+                    removedTasks.add(t.id to t.partFilePath)
                 } else {
                     keep.add(t)
                 }
@@ -329,10 +336,15 @@ object DownloadStore {
             tasks.addAll(keep)
             scheduleDiskFlushLocked(immediate = true)
         }
-        if (removedParts.isNotEmpty()) {
+        val ctx = appContext
+        if (removedTasks.isNotEmpty()) {
             diskIoExecutor.execute {
-                for (p in removedParts) {
-                    runCatching { File(p).delete() }
+                for ((tid, p) in removedTasks) {
+                    if (ctx != null) {
+                        StorageExportHelper.deleteTaskTempArtifacts(ctx, tid, p)
+                    } else if (p.isNotBlank()) {
+                        runCatching { File(p).delete() }
+                    }
                 }
             }
         }
@@ -502,6 +514,8 @@ object DownloadStore {
         obj.put("done", task.downloadedBytes)
         obj.put("res", task.supportsResume)
         obj.put("hls", task.isHlsStream)
+        obj.put("ytdlp", task.useYtDlp)
+        task.ytDlpFormatSelector?.let { obj.put("ytfmt", it) }
         obj.put("hlsc", task.hlsCompletedChunks)
         obj.put("conn", task.requestedConnections)
         obj.put("prio", task.priorityBoost)
@@ -567,6 +581,8 @@ object DownloadStore {
                 downloadedBytes = obj.optLong("done", 0L),
                 supportsResume = obj.optBoolean("res", false),
                 isHlsStream = obj.optBoolean("hls", false),
+                useYtDlp = obj.optBoolean("ytdlp", false),
+                ytDlpFormatSelector = obj.optString("ytfmt").takeIf { it.isNotEmpty() },
                 hlsCompletedChunks = obj.optInt("hlsc", 0),
                 requestedConnections = obj.optInt("conn", 8).coerceIn(1, 16),
                 priorityBoost = obj.optLong("prio", 0L),
