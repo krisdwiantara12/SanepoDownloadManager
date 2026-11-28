@@ -23,6 +23,13 @@ enum class DownloadStatus(val label: String) {
     FAILED("Gagal / Link Kedaluwarsa")
 }
 
+enum class DownloadSortMode(val label: String) {
+    NEWEST("Terbaru"),
+    NAME_ASC("Nama A-Z"),
+    SIZE_DESC("Terbesar"),
+    PROGRESS_DESC("Progres")
+}
+
 data class SegmentState(
     val index: Int,
     val startByte: Long,
@@ -56,8 +63,10 @@ data class DownloadTask(
     val etaSeconds: Long = -1L,
     val supportsResume: Boolean = false,
     val isHlsStream: Boolean = false,
+    val hlsCompletedChunks: Int = 0,
     val requestedConnections: Int = 8,
     val activeConnections: Int = 0,
+    val priorityBoost: Long = 0L,
     val segments: List<SegmentState> = emptyList(),
     val status: DownloadStatus = DownloadStatus.QUEUED,
     val errorMessage: String? = null,
@@ -67,6 +76,7 @@ data class DownloadTask(
     val partFilePath: String = "",
     val outputUriOrPath: String? = null,
     val sha256Hex: String? = null,
+    val md5Hex: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val completedAtMs: Long? = null
 ) {
@@ -115,7 +125,9 @@ data class GlobalDmSettings(
     val scheduledStopMinutesOfDay: Int = -1,
     val dynamicSegmentSplit: Boolean = true,
     val batteryGuardEnabled: Boolean = true,
-    val chargingOnly: Boolean = false
+    val chargingOnly: Boolean = false,
+    val desktopBrowserMode: Boolean = false,
+    val popupBlockerEnabled: Boolean = true
 )
 
 data class ExtractedMediaStream(
@@ -124,7 +136,8 @@ data class ExtractedMediaStream(
     val fileName: String,
     val mimeType: String,
     val totalBytes: Long = -1L,
-    val isHls: Boolean = false
+    val isHls: Boolean = false,
+    val hasAudioTrack: Boolean = true
 )
 
 data class UrlProbeResult(

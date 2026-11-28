@@ -11,7 +11,21 @@ import java.util.Locale
 object HttpConnectionHelper {
 
     const val DEFAULT_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 SanepoDM/1.2"
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 SanepoDM/1.3"
+    const val DESKTOP_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+    private val AD_OR_POPUP_HOSTS = setOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+        "popads.net", "popcash.net", "propellerads.com", "adsterra.com", "exoclick.com",
+        "trafficjunky.com", "mgid.com", "taboola.com", "outbrain.com", "adf.ly", "ouo.press"
+    )
+
+    fun isLikelyPopupAdHost(rawUrl: String): Boolean {
+        val host = runCatching { URL(rawUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        if (host.isEmpty()) return false
+        return AD_OR_POPUP_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
 
     fun openWithRedirects(
         initialUrl: String,
@@ -149,7 +163,13 @@ object HttpConnectionHelper {
                 supportsResume = ar?.contains("bytes", ignoreCase = true) == true
                 conn.disconnect()
                 conn = null
-            } else if (code == HttpURLConnection.HTTP_FORBIDDEN || code == HttpURLConnection.HTTP_UNAUTHORIZED || code == 416) {
+            } else if (code == HttpURLConnection.HTTP_BAD_REQUEST ||
+                code == HttpURLConnection.HTTP_FORBIDDEN ||
+                code == HttpURLConnection.HTTP_UNAUTHORIZED ||
+                code == 405 ||
+                code == 416 ||
+                code == 501
+            ) {
                 conn.disconnect()
                 conn = null
                 val (headConn, headUrl) = openWithRedirects(

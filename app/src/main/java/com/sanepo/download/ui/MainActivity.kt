@@ -3,6 +3,7 @@ package com.sanepo.download.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.TimePickerDialog
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -61,6 +62,7 @@ import com.sanepo.download.engine.SocialMediaExtractor
 import com.sanepo.download.engine.StorageExportHelper
 import com.sanepo.download.engine.ZipArchiveHelper
 import com.sanepo.download.model.DownloadCategory
+import com.sanepo.download.model.DownloadSortMode
 import com.sanepo.download.model.DownloadStatus
 import com.sanepo.download.model.DownloadTask
 import com.sanepo.download.model.GlobalDmSettings
@@ -85,6 +87,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
     private var currentTab = Tab.DOWNLOADS
     private var selectedCategoryFilter: DownloadCategory? = null
+    private var searchQuery: String = ""
+    private var sortMode: DownloadSortMode = DownloadSortMode.NEWEST
     private var lastClipboardPrompted: String? = null
     private var lastCategoryStatsSig: String? = null
     private var downloadService: DownloadService? = null
@@ -95,6 +99,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
     @Volatile
     private var browserUserAgent: String = HttpConnectionHelper.DEFAULT_USER_AGENT
+
+    @Volatile
+    private var currentBrowserPageUrl: String? = null
 
     private lateinit var taskAdapter: DownloadTaskAdapter
 
@@ -109,6 +116,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private lateinit var btnAddBatch: Button
     private lateinit var btnPauseResumeAll: Button
     private lateinit var tvRuleStatusLine: TextView
+    private lateinit var etSearchDownloads: EditText
+    private lateinit var btnSortDownloads: Button
     private lateinit var categoryChipContainer: LinearLayout
     private lateinit var rvDownloads: RecyclerView
     private lateinit var emptyDownloadsState: View
@@ -116,6 +125,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private lateinit var tvEmptySubtitle: TextView
 
     private lateinit var etBrowserUrl: EditText
+    private lateinit var btnToggleDesktopMode: Button
     private lateinit var progressWebLoad: ProgressBar
     private lateinit var bannerRefreshLinkMode: View
     private lateinit var tvRefreshLinkInfo: TextView
@@ -127,6 +137,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private lateinit var btnScanAllPageLinks: Button
     private lateinit var btnOpenGrabbedList: Button
 
+    private lateinit var tvStorageFreeInfo: TextView
     private lateinit var categoryStatsContainer: LinearLayout
     private lateinit var tvSetSegVal: TextView
     private lateinit var tvSetConcVal: TextView
@@ -137,6 +148,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     private lateinit var cbChargingOnly: CheckBox
     private lateinit var cbClipboardWatch: CheckBox
     private lateinit var cbStopQueueDone: CheckBox
+    private lateinit var cbPopupBlocker: CheckBox
     private lateinit var btnPickStopSchedule: Button
     private lateinit var btnClearStopSchedule: Button
     private lateinit var btnImportTxt: Button
@@ -251,8 +263,16 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         super.onResume()
         activityResumed = true
         syncWebViewLifecycle()
-        if (DownloadStore.getSettings().clipboardMonitorEnabled) {
-            uiHandler.postDelayed({ checkClipboardForNewUrl() }, 350L)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && DownloadStore.getSettings().clipboardMonitorEnabled) {
+            uiHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    checkClipboardForNewUrl()
+                }
+            }, 180L)
         }
     }
 
@@ -310,19 +330,38 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         }
         btnPauseResumeAll.text = if (hasRunningOrQueued) "Jeda Semua" else "Lanjut Semua"
 
-        val filtered = if (selectedCategoryFilter == null) {
+        val categoryFiltered = if (selectedCategoryFilter == null) {
             tasks
         } else {
             tasks.filter { it.category == selectedCategoryFilter }
+        }
+        val q = searchQuery.trim().lowercase(Locale.ROOT)
+        val queryFiltered = if (q.isEmpty()) {
+            categoryFiltered
+        } else {
+            categoryFiltered.filter {
+                it.fileName.lowercase(Locale.ROOT).contains(q) ||
+                    it.url.lowercase(Locale.ROOT).contains(q) ||
+                    it.category.label.lowercase(Locale.ROOT).contains(q)
+            }
+        }
+        val filtered = when (sortMode) {
+            DownloadSortMode.NEWEST -> queryFiltered
+            DownloadSortMode.NAME_ASC -> queryFiltered.sortedBy { it.fileName.lowercase(Locale.ROOT) }
+            DownloadSortMode.SIZE_DESC -> queryFiltered.sortedByDescending { maxOf(it.totalBytes, it.downloadedBytes) }
+            DownloadSortMode.PROGRESS_DESC -> queryFiltered.sortedByDescending { it.overallPercent() }
         }
         taskAdapter.submitList(filtered)
 
         if (filtered.isEmpty()) {
             emptyDownloadsState.visibility = View.VISIBLE
-            if (selectedCategoryFilter == null) {
+            if (q.isNotEmpty()) {
+                tvEmptyTitle.text = "Tidak ditemukan \"$searchQuery\""
+                tvEmptySubtitle.text = "Coba kata kunci lain atau hapus teks pencarian."
+            } else if (selectedCategoryFilter == null) {
                 tvEmptyTitle.text = "Belum ada antrean unduhan"
                 tvEmptySubtitle.text =
-                    "Ketuk + Tambah URL, Bagikan link dari Chrome/Telegram ke aplikasi ini, atau buka tab Browser untuk menangkap media & link halaman."
+                    "Ketuk + Tambah URL, Bagikan link dari Chrome/Telegram/Sosmed, atau buka tab Browser."
             } else {
                 tvEmptyTitle.text = "Belum ada berkas ${selectedCategoryFilter?.label}"
                 tvEmptySubtitle.text = "Unduh berkas kategori ini lewat + Tambah URL atau tab Browser."
@@ -358,6 +397,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         btnAddBatch = findViewById(R.id.btnAddBatch)
         btnPauseResumeAll = findViewById(R.id.btnPauseResumeAll)
         tvRuleStatusLine = findViewById(R.id.tvRuleStatusLine)
+        etSearchDownloads = findViewById(R.id.etSearchDownloads)
+        btnSortDownloads = findViewById(R.id.btnSortDownloads)
         categoryChipContainer = findViewById(R.id.categoryChipContainer)
         rvDownloads = findViewById(R.id.rvDownloads)
         emptyDownloadsState = findViewById(R.id.emptyDownloadsState)
@@ -365,6 +406,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         tvEmptySubtitle = findViewById(R.id.tvEmptySubtitle)
 
         etBrowserUrl = findViewById(R.id.etBrowserUrl)
+        btnToggleDesktopMode = findViewById(R.id.btnToggleDesktopMode)
         progressWebLoad = findViewById(R.id.progressWebLoad)
         bannerRefreshLinkMode = findViewById(R.id.bannerRefreshLinkMode)
         tvRefreshLinkInfo = findViewById(R.id.tvRefreshLinkInfo)
@@ -376,6 +418,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         btnScanAllPageLinks = findViewById(R.id.btnScanAllPageLinks)
         btnOpenGrabbedList = findViewById(R.id.btnOpenGrabbedList)
 
+        tvStorageFreeInfo = findViewById(R.id.tvStorageFreeInfo)
         categoryStatsContainer = findViewById(R.id.categoryStatsContainer)
         tvSetSegVal = findViewById(R.id.tvSetSegVal)
         tvSetConcVal = findViewById(R.id.tvSetConcVal)
@@ -386,6 +429,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         cbChargingOnly = findViewById(R.id.cbChargingOnly)
         cbClipboardWatch = findViewById(R.id.cbClipboardWatch)
         cbStopQueueDone = findViewById(R.id.cbStopQueueDone)
+        cbPopupBlocker = findViewById(R.id.cbPopupBlocker)
         btnPickStopSchedule = findViewById(R.id.btnPickStopSchedule)
         btnClearStopSchedule = findViewById(R.id.btnClearStopSchedule)
         btnImportTxt = findViewById(R.id.btnImportTxt)
@@ -500,6 +544,29 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         findViewById<View>(R.id.btnEmptyOpenBrowser).setOnClickListener { selectTab(Tab.BROWSER) }
         btnAddBatch.setOnClickListener { showBatchDownloadDialog() }
 
+        etSearchDownloads.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                searchQuery = s?.toString().orEmpty()
+                onDownloadsUpdated(
+                    DownloadStore.getTasksSorted(),
+                    DownloadStore.getSettings(),
+                    DownloadStore.getGrabbedMedia()
+                )
+            }
+        })
+        btnSortDownloads.setOnClickListener {
+            val allModes = DownloadSortMode.entries
+            sortMode = allModes[(sortMode.ordinal + 1) % allModes.size]
+            btnSortDownloads.text = "Urut: ${sortMode.label}"
+            onDownloadsUpdated(
+                DownloadStore.getTasksSorted(),
+                DownloadStore.getSettings(),
+                DownloadStore.getGrabbedMedia()
+            )
+        }
+
         btnPauseResumeAll.setOnClickListener {
             val anyActive = DownloadStore.getTasksSorted().any {
                 it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.PROBING
@@ -539,6 +606,13 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         }
         findViewById<View>(R.id.btnWebRefresh).setOnClickListener {
             navigateBrowserFromInput()
+        }
+        btnToggleDesktopMode.setOnClickListener {
+            val nextDesktop = !DownloadStore.getSettings().desktopBrowserMode
+            DownloadStore.updateSettings { copy(desktopBrowserMode = nextDesktop) }
+            applyBrowserUserAgent(nextDesktop, reloadCurrent = true)
+            val label = if (nextDesktop) "Mode Browser Desktop (PC) aktif" else "Mode Browser Seluler (HP) aktif"
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
         }
         findViewById<View>(R.id.btnWebRetry).setOnClickListener {
             bannerWebError.visibility = View.GONE
@@ -599,6 +673,10 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             val checked = cbStopQueueDone.isChecked
             DownloadStore.updateSettings { copy(stopWhenQueueDone = checked) }
         }
+        cbPopupBlocker.setOnClickListener {
+            val checked = cbPopupBlocker.isChecked
+            DownloadStore.updateSettings { copy(popupBlockerEnabled = checked) }
+        }
         btnPickStopSchedule.setOnClickListener {
             val curMin = DownloadStore.getSettings().scheduledStopMinutesOfDay
             val cal = Calendar.getInstance()
@@ -629,6 +707,14 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 .setTitle("Bersihkan Riwayat Selesai")
                 .setMessage("Hapus semua item berstatus Selesai dari daftar? Berkas di folder Download/SanepoDM tetap aman.")
                 .setPositiveButton("Bersihkan") { _, _ -> DownloadStore.clearCompleted() }
+                .setNegativeButton("Batal", null)
+                .show()
+        }
+        findViewById<View>(R.id.btnClearFailedList).setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Bersihkan Tugas Gagal")
+                .setMessage("Hapus semua antrean berstatus Gagal beserta sisa berkas sementaranya?")
+                .setPositiveButton("Bersihkan") { _, _ -> DownloadStore.clearFailed() }
                 .setNegativeButton("Batal", null)
                 .show()
         }
@@ -693,6 +779,14 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         cbChargingOnly.isChecked = settings.chargingOnly
         cbClipboardWatch.isChecked = settings.clipboardMonitorEnabled
         cbStopQueueDone.isChecked = settings.stopWhenQueueDone
+        cbPopupBlocker.isChecked = settings.popupBlockerEnabled
+        applyBrowserUserAgent(settings.desktopBrowserMode, reloadCurrent = false)
+        val freeBytes = StorageExportHelper.getAvailableDiskBytes(this)
+        tvStorageFreeInfo.text = if (freeBytes != Long.MAX_VALUE) {
+            "Download/SanepoDM · Tersedia ${DownloadUtils.formatBytes(freeBytes)}"
+        } else {
+            "Disimpan di folder Download/SanepoDM/"
+        }
 
         if (settings.scheduledStopMinutesOfDay >= 0) {
             val hh = settings.scheduledStopMinutesOfDay / 60
@@ -1152,6 +1246,28 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         }
     }
 
+    private fun applyBrowserUserAgent(desktop: Boolean, reloadCurrent: Boolean) {
+        val nextUa = if (desktop) HttpConnectionHelper.DESKTOP_USER_AGENT else HttpConnectionHelper.DEFAULT_USER_AGENT
+        browserUserAgent = nextUa
+        btnToggleDesktopMode.text = if (desktop) "PC" else "HP"
+        btnToggleDesktopMode.setBackgroundResource(if (desktop) R.drawable.bg_accent_btn else R.drawable.bg_keycap_btn)
+        btnToggleDesktopMode.setTextColor(
+            ContextCompat.getColor(this, if (desktop) R.color.ink_on_accent else R.color.ink_primary)
+        )
+        if (browserInitialized) {
+            webViewGrabber.settings.userAgentString = nextUa
+            if (reloadCurrent && !webViewGrabber.url.isNullOrBlank()) {
+                webViewGrabber.reload()
+            }
+        }
+    }
+
+    private fun copyTextToClipboard(label: String, text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "$label disalin ke papan klip.", Toast.LENGTH_SHORT).show()
+    }
+
     private fun showTaskDetailDialog(task: DownloadTask) {
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_task_detail, null)
         view.findViewById<TextView>(R.id.tvDetailTitle).text = task.fileName
@@ -1162,13 +1278,50 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             appendLine("URL: ${task.url}")
             task.referer?.let { appendLine("Sumber: $it") }
             task.outputUriOrPath?.let { appendLine("Lokasi: $it") }
-            task.sha256Hex?.let { append("SHA-256: $it") }
+            task.sha256Hex?.let { appendLine("SHA-256: $it") }
+            task.md5Hex?.let { append("MD5: $it") }
         }
+        val btnCopyUrl = view.findViewById<Button>(R.id.btnDetailCopyUrl)
+        val btnCopyHash = view.findViewById<Button>(R.id.btnDetailCopyHash)
+        val btnPrioritize = view.findViewById<Button>(R.id.btnDetailPrioritize)
+        btnCopyUrl.setOnClickListener { copyTextToClipboard("URL Unduhan", task.url) }
+
+        if (!task.sha256Hex.isNullOrBlank()) {
+            btnCopyHash.visibility = View.VISIBLE
+            btnCopyHash.setOnClickListener { copyTextToClipboard("SHA-256", task.sha256Hex) }
+        }
+        val canPrioritize = task.status == DownloadStatus.QUEUED ||
+            task.status == DownloadStatus.PAUSED ||
+            task.status == DownloadStatus.SCHEDULED
+        var detailDialogRef: AlertDialog? = null
+        if (canPrioritize) {
+            btnPrioritize.visibility = View.VISIBLE
+            btnPrioritize.setOnClickListener {
+                val svc = downloadService
+                if (svc != null) {
+                    svc.prioritizeTask(task.id)
+                } else {
+                    DownloadStore.mutateTask(task.id, saveToDisk = true, forceUi = true) {
+                        copy(
+                            priorityBoost = System.currentTimeMillis(),
+                            status = DownloadStatus.QUEUED,
+                            scheduledAtMs = null,
+                            nextRetryAtMs = null,
+                            errorMessage = null
+                        )
+                    }
+                    DownloadService.wakeupIfNeeded(this)
+                }
+                detailDialogRef?.dismiss()
+                Toast.makeText(this, "${task.fileName} diprioritaskan ke urutan teratas.", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         val tvSegs = view.findViewById<TextView>(R.id.tvDetailSegments)
         tvSegs.text = if (task.segments.isEmpty()) {
             "Menunggu pembagian segmen..."
         } else if (task.isHlsStream) {
-            "Aliran video HLS (.m3u8) didekripsi & digabung berurutan."
+            "Aliran video HLS (.m3u8) (${task.hlsCompletedChunks} potongan selesai)."
         } else {
             task.segments.joinToString("\n") { seg ->
                 val len = seg.lengthBytes()
@@ -1180,7 +1333,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
 
         val etSha = view.findViewById<EditText>(R.id.etVerifySha256)
         val tvShaResult = view.findViewById<TextView>(R.id.tvVerifyShaResult)
-        if (!task.sha256Hex.isNullOrBlank()) {
+        if (!task.sha256Hex.isNullOrBlank() || !task.md5Hex.isNullOrBlank()) {
             etSha.visibility = View.VISIBLE
             tvShaResult.visibility = View.VISIBLE
             etSha.addTextChangedListener(object : TextWatcher {
@@ -1188,16 +1341,24 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     val pasted = s?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                    val shaMatch = !task.sha256Hex.isNullOrBlank() && pasted == task.sha256Hex.lowercase(Locale.ROOT)
+                    val md5Match = !task.md5Hex.isNullOrBlank() && pasted == task.md5Hex.lowercase(Locale.ROOT)
                     if (pasted.isEmpty()) {
                         tvShaResult.text = ""
-                    } else if (pasted == task.sha256Hex.lowercase(Locale.ROOT)) {
+                    } else if (shaMatch) {
                         tvShaResult.text = "Cocok 100% dengan SHA-256 berkas hasil unduhan."
                         tvShaResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_live))
+                    } else if (md5Match) {
+                        tvShaResult.text = "Cocok 100% dengan MD5 berkas hasil unduhan."
+                        tvShaResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_live))
+                    } else if (pasted.length == 32 && !task.md5Hex.isNullOrBlank()) {
+                        tvShaResult.text = "MD5 TIDAK COCOK! Berkas berbeda atau rusak."
+                        tvShaResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_err))
                     } else if (pasted.length >= 64) {
-                        tvShaResult.text = "TIDAK COCOK! Berkas mungkin berbeda atau rusak."
+                        tvShaResult.text = "SHA-256 TIDAK COCOK! Berkas berbeda atau rusak."
                         tvShaResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_err))
                     } else {
-                        tvShaResult.text = "Masukkan 64 karakter hex SHA-256..."
+                        tvShaResult.text = "Masukkan 32 karakter MD5 atau 64 karakter SHA-256..."
                         tvShaResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink_secondary))
                     }
                 }
@@ -1207,15 +1368,29 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         val isZipCompleted = task.status == DownloadStatus.COMPLETED &&
             task.fileName.lowercase(Locale.ROOT).endsWith(".zip")
 
+        val performDelete: (Boolean) -> Unit = { deleteFileAlso ->
+            val svc = downloadService
+            if (svc != null) {
+                svc.deleteTask(task.id, deleteOutputFile = deleteFileAlso)
+            } else {
+                DownloadStore.removeTask(task.id, deletePartAndFile = deleteFileAlso)
+            }
+        }
+
         val builder = AlertDialog.Builder(this)
             .setView(view)
             .setNegativeButton("Tutup", null)
             .setNeutralButton("Hapus Tugas") { _, _ ->
-                val svc = downloadService
-                if (svc != null) {
-                    svc.deleteTask(task.id, deleteOutputFile = false)
+                if (!task.outputUriOrPath.isNullOrBlank()) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Hapus ${task.fileName}?")
+                        .setMessage("Pilih apakah hanya menghapus catatan riwayat atau sekalian menghapus berkas fisik dari folder Download/SanepoDM.")
+                        .setPositiveButton("Hapus Tugas & Berkas") { _, _ -> performDelete(true) }
+                        .setNeutralButton("Hapus Riwayat Saja") { _, _ -> performDelete(false) }
+                        .setNegativeButton("Batal", null)
+                        .show()
                 } else {
-                    DownloadStore.removeTask(task.id, deletePartAndFile = false)
+                    performDelete(false)
                 }
             }
         if (task.status == DownloadStatus.PAUSED ||
@@ -1234,7 +1409,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 handlePrimaryCompletedAction(task)
             }
         }
-        builder.show()
+        detailDialogRef = builder.create()
+        detailDialogRef?.show()
     }
 
     private fun handlePrimaryCompletedAction(task: DownloadTask) {
@@ -1380,7 +1556,8 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             }
             val pageRef = pageTitle?.trim()?.takeIf { it.isNotEmpty() }
             val cookies = runCatching { CookieManager.getInstance().getCookie(clean) }.getOrNull()
-            val classified = SocialMediaExtractor.classifyNetworkRequestForGrabber(clean, null, cookies, browserUserAgent)
+            val refererPage = currentBrowserPageUrl
+            val classified = SocialMediaExtractor.classifyNetworkRequestForGrabber(clean, refererPage, cookies, browserUserAgent)
             if (classified != null) {
                 val finalName = if (pageRef != null && !clean.contains(".zip", ignoreCase = true) && !clean.contains(".apk", ignoreCase = true)) {
                     val ext = classified.fileName.substringAfterLast('.', "mp4")
@@ -1389,6 +1566,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                 DownloadStore.addGrabbedMedia(
                     classified.copy(
                         fileName = finalName,
+                        referer = refererPage,
                         sourceTag = kindLabel?.takeIf { it.isNotBlank() } ?: classified.sourceTag
                     )
                 )
@@ -1410,7 +1588,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                         category = DownloadUtils.classifyCategory(guessedName, effectiveMime),
                         isHls = isHls,
                         sourceTag = kindLabel?.takeIf { it.isNotBlank() } ?: "Video / Stream Halaman",
-                        referer = null,
+                        referer = refererPage,
                         cookieHeader = cookies,
                         userAgent = browserUserAgent
                     )
@@ -1422,13 +1600,16 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     private fun initWebViewGrabber() {
         browserInitialized = true
-        browserUserAgent = HttpConnectionHelper.DEFAULT_USER_AGENT
+        val desktopMode = DownloadStore.getSettings().desktopBrowserMode
+        browserUserAgent = if (desktopMode) HttpConnectionHelper.DESKTOP_USER_AGENT else HttpConnectionHelper.DEFAULT_USER_AGENT
+        applyBrowserUserAgent(desktopMode, reloadCurrent = false)
         webViewGrabber.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
             useWideViewPort = true
             loadWithOverviewMode = true
+            setSupportMultipleWindows(false)
             userAgentString = browserUserAgent
         }
         webViewGrabber.addJavascriptInterface(SanepoSnifferBridge(), "SanepoSniffer")
@@ -1449,12 +1630,16 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
         webViewGrabber.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 bannerWebError.visibility = View.GONE
-                if (!url.isNullOrBlank()) etBrowserUrl.setText(url)
+                if (!url.isNullOrBlank()) {
+                    currentBrowserPageUrl = url
+                    etBrowserUrl.setText(url)
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 progressWebLoad.visibility = View.GONE
                 if (!url.isNullOrBlank()) {
+                    currentBrowserPageUrl = url
                     etBrowserUrl.setText(url)
                     injectLiveMediaSniffer(url)
                     scanDomMediaLinks(url)
@@ -1464,6 +1649,12 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val navUrl = request?.url?.toString() ?: return false
                 if (!DownloadUtils.isHttpUrl(navUrl)) return false
+                if (DownloadStore.getSettings().popupBlockerEnabled && HttpConnectionHelper.isLikelyPopupAdHost(navUrl)) {
+                    uiHandler.post {
+                        Toast.makeText(this@MainActivity, "Tautan pop-up/iklan diblokir.", Toast.LENGTH_SHORT).show()
+                    }
+                    return true
+                }
                 if (DownloadUtils.isDownloadableDocumentOrMediaUrl(navUrl, allowAnyBinaryExtension = false)) {
                     val cookies = runCatching { CookieManager.getInstance().getCookie(navUrl) }.getOrNull()
                     val guessedName = DownloadUtils.resolveFileName(navUrl, null, null, DownloadUtils.isHlsUrlOrMime(navUrl, null))
@@ -1571,7 +1762,9 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
               if(window.__sanepoSniffInstalled) return;
               window.__sanepoSniffInstalled = true;
               var seen = {};
-              var title = (document.querySelector('meta[property="og:title"]')?.content || document.title || '').slice(0, 70);
+              function currentTitle(){
+                return (document.querySelector('meta[property="og:title"]')?.content || document.title || '').slice(0, 70);
+              }
               function report(u, lbl){
                 try{
                   if(!u || typeof u !== 'string') return;
@@ -1579,7 +1772,7 @@ class MainActivity : AppCompatActivity(), DownloadStore.Observer {
                   if(seen[u]) return;
                   seen[u]=true;
                   if(window.SanepoSniffer && window.SanepoSniffer.onMediaDetected){
-                    window.SanepoSniffer.onMediaDetected(u, lbl||'', title);
+                    window.SanepoSniffer.onMediaDetected(u, lbl||'', currentTitle());
                   }
                 }catch(e){}
               }

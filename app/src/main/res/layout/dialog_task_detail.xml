@@ -26,7 +26,55 @@
             android:fontFamily="monospace"
             android:text="Memuat detail..."
             android:textColor="@color/ink_secondary"
-            android:textSize="12sp" />
+            android:textSize="11.5sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnDetailCopyUrl"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_keycap_btn"
+                android:minHeight="48dp"
+                android:text="Salin URL"
+                android:textAllCaps="false"
+                android:textColor="@color/ink_primary"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnDetailCopyHash"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_keycap_btn"
+                android:minHeight="48dp"
+                android:text="Salin SHA-256"
+                android:textAllCaps="false"
+                android:textColor="@color/ink_primary"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btnDetailPrioritize"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="@drawable/bg_keycap_btn"
+                android:minHeight="48dp"
+                android:text="Prioritaskan"
+                android:textAllCaps="false"
+                android:textColor="@color/accent_ink"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </LinearLayout>
 
         <TextView
             android:layout_width="match_parent"
@@ -56,7 +104,7 @@
             android:layout_marginTop="10dp"
             android:background="@drawable/bg_input_well"
             android:fontFamily="monospace"
-            android:hint="Tempel SHA-256 sumber resmi untuk verifikasi keaslian file"
+            android:hint="Tempel MD5 (32 char) atau SHA-256 (64 char) untuk verifikasi file"
             android:inputType="text"
             android:minHeight="48dp"
             android:padding="10dp"

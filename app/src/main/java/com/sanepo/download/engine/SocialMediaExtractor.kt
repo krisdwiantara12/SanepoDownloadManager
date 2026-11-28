@@ -333,7 +333,11 @@ object SocialMediaExtractor {
             if (count >= 15) break
         }
 
-        val streamsList = found.values.toList()
+        val streamsList = found.values.sortedWith(
+            compareByDescending<ExtractedMediaStream> { !it.isHls && it.hasAudioTrack }
+                .thenByDescending { it.isHls }
+                .thenByDescending { it.totalBytes }
+        )
         val needsFallback = streamsList.isEmpty() && (platform != null || html.contains("<video", ignoreCase = true))
         val note = when {
             streamsList.isNotEmpty() -> null
@@ -408,11 +412,13 @@ object SocialMediaExtractor {
                     fileName = "$videoTitle.$ext",
                     mimeType = mimeClean,
                     totalBytes = clen,
-                    isHls = false
+                    isHls = false,
+                    hasAudioTrack = !isAdaptive || isAudio
                 )
             }
         }
 
+        // Prioritize progressive Video+Audio muxed streams before video-only adaptive tracks
         collectFormats(streaming.optJSONArray("formats"), isAdaptive = false)
         collectFormats(streaming.optJSONArray("adaptiveFormats"), isAdaptive = true)
     }
@@ -470,6 +476,15 @@ object SocialMediaExtractor {
             .replace("\\u0026", "&", ignoreCase = true)
             .replace("\\u003D", "=", ignoreCase = true)
             .replace("\\u003F", "?", ignoreCase = true)
+            .replace("\\u0025", "%", ignoreCase = true)
+            .replace("\\x2F", "/", ignoreCase = true)
+            .replace("\\x26", "&", ignoreCase = true)
+            .replace("\\x3D", "=", ignoreCase = true)
+            .replace("\\x3F", "?", ignoreCase = true)
+            .replace("&#x2F;", "/", ignoreCase = true)
+            .replace("&#x26;", "&", ignoreCase = true)
+            .replace("&#x3D;", "=", ignoreCase = true)
+            .replace("&#038;", "&")
             .replace("\\/", "/")
             .replace("&amp;", "&")
     }

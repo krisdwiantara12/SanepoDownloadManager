@@ -42,6 +42,8 @@ object DownloadStore {
     private const val KEY_DYNAMIC_SPLIT = "dynamic_seg_split"
     private const val KEY_BATTERY_GUARD = "battery_guard"
     private const val KEY_CHARGING_ONLY = "charging_only"
+    private const val KEY_DESKTOP_UA = "desktop_browser_ua"
+    private const val KEY_POPUP_BLOCKER = "popup_blocker"
 
     private val mainHandler: Handler? by lazy {
         runCatching { Looper.getMainLooper()?.let { Handler(it) } }.getOrNull()
@@ -112,7 +114,8 @@ object DownloadStore {
                     DownloadStatus.FAILED -> 3
                     DownloadStatus.COMPLETED -> 4
                 }
-            }.thenByDescending { it.createdAtMs }
+            }.thenByDescending { it.priorityBoost }
+                .thenByDescending { it.createdAtMs }
         )
     }
 
@@ -121,7 +124,7 @@ object DownloadStore {
     fun findExistingTaskByUrl(rawUrl: String): DownloadTask? {
         val clean = rawUrl.trim()
         if (clean.isEmpty()) return null
-        return tasks.firstOrNull { it.url.equals(clean, ignoreCase = false) }
+        return tasks.firstOrNull { it.url == clean }
     }
 
     fun hasActiveOrRunnableWork(): Boolean {
@@ -146,7 +149,6 @@ object DownloadStore {
         notifyObservers(forceImmediate = true)
     }
 
-    /** Creates and persists a new download task directly in DownloadStore without requiring a bound Service. */
     fun createNewTask(
         context: Context,
         url: String,
@@ -169,7 +171,6 @@ object DownloadStore {
         val taskId = UUID.randomUUID().toString().replace("-", "").take(12)
         val partFile = StorageExportHelper.allocatePartFile(context, taskId)
         val conns = connections.coerceIn(1, 16)
-        // Leave segments empty when totalBytes is unknown so worker always probes and unlocks multi-segment acceleration
         val plannedSegments = when {
             isHlsStream -> emptyList()
             totalBytes > 0L && supportsResume -> DownloadUtils.planSegments(totalBytes, conns)
@@ -289,13 +290,14 @@ object DownloadStore {
             removed = if (idx >= 0) tasks.removeAt(idx) else null
             scheduleDiskFlushLocked(immediate = true)
         }
+        val ctx = appContext
         if (removed != null) {
             diskIoExecutor.execute {
                 if (removed.partFilePath.isNotBlank()) {
                     runCatching { File(removed.partFilePath).delete() }
                 }
-                if (deletePartAndFile && !removed.outputUriOrPath.isNullOrBlank() && !removed.outputUriOrPath.startsWith("content://")) {
-                    runCatching { File(removed.outputUriOrPath).delete() }
+                if (deletePartAndFile && ctx != null && !removed.outputUriOrPath.isNullOrBlank()) {
+                    StorageExportHelper.deletePublishedOutput(ctx, removed.outputUriOrPath)
                 }
             }
         }
@@ -308,6 +310,31 @@ object DownloadStore {
             tasks.clear()
             tasks.addAll(keep)
             scheduleDiskFlushLocked(immediate = true)
+        }
+        notifyObservers(forceImmediate = true)
+    }
+
+    fun clearFailed() {
+        val removedParts = mutableListOf<String>()
+        synchronized(writeLock) {
+            val keep = mutableListOf<DownloadTask>()
+            for (t in tasks) {
+                if (t.status == DownloadStatus.FAILED) {
+                    if (t.partFilePath.isNotBlank()) removedParts.add(t.partFilePath)
+                } else {
+                    keep.add(t)
+                }
+            }
+            tasks.clear()
+            tasks.addAll(keep)
+            scheduleDiskFlushLocked(immediate = true)
+        }
+        if (removedParts.isNotEmpty()) {
+            diskIoExecutor.execute {
+                for (p in removedParts) {
+                    runCatching { File(p).delete() }
+                }
+            }
         }
         notifyObservers(forceImmediate = true)
     }
@@ -391,7 +418,9 @@ object DownloadStore {
             scheduledStopMinutesOfDay = p.getInt(KEY_STOP_TIME, -1),
             dynamicSegmentSplit = p.getBoolean(KEY_DYNAMIC_SPLIT, true),
             batteryGuardEnabled = p.getBoolean(KEY_BATTERY_GUARD, true),
-            chargingOnly = p.getBoolean(KEY_CHARGING_ONLY, false)
+            chargingOnly = p.getBoolean(KEY_CHARGING_ONLY, false),
+            desktopBrowserMode = p.getBoolean(KEY_DESKTOP_UA, false),
+            popupBlockerEnabled = p.getBoolean(KEY_POPUP_BLOCKER, true)
         )
     }
 
@@ -408,6 +437,8 @@ object DownloadStore {
             .putBoolean(KEY_DYNAMIC_SPLIT, s.dynamicSegmentSplit)
             .putBoolean(KEY_BATTERY_GUARD, s.batteryGuardEnabled)
             .putBoolean(KEY_CHARGING_ONLY, s.chargingOnly)
+            .putBoolean(KEY_DESKTOP_UA, s.desktopBrowserMode)
+            .putBoolean(KEY_POPUP_BLOCKER, s.popupBlockerEnabled)
             .apply()
     }
 
@@ -471,7 +502,9 @@ object DownloadStore {
         obj.put("done", task.downloadedBytes)
         obj.put("res", task.supportsResume)
         obj.put("hls", task.isHlsStream)
+        obj.put("hlsc", task.hlsCompletedChunks)
         obj.put("conn", task.requestedConnections)
+        obj.put("prio", task.priorityBoost)
         obj.put("st", task.status.name)
         task.errorMessage?.let { obj.put("err", it) }
         obj.put("rc", task.retryCount)
@@ -480,6 +513,7 @@ object DownloadStore {
         obj.put("part", task.partFilePath)
         task.outputUriOrPath?.let { obj.put("out", it) }
         task.sha256Hex?.let { obj.put("sha", it) }
+        task.md5Hex?.let { obj.put("md5", it) }
         obj.put("cts", task.createdAtMs)
         task.completedAtMs?.let { obj.put("dts", it) }
 
@@ -533,7 +567,9 @@ object DownloadStore {
                 downloadedBytes = obj.optLong("done", 0L),
                 supportsResume = obj.optBoolean("res", false),
                 isHlsStream = obj.optBoolean("hls", false),
+                hlsCompletedChunks = obj.optInt("hlsc", 0),
                 requestedConnections = obj.optInt("conn", 8).coerceIn(1, 16),
+                priorityBoost = obj.optLong("prio", 0L),
                 segments = segs,
                 status = st,
                 errorMessage = obj.optString("err").takeIf { it.isNotEmpty() },
@@ -543,6 +579,7 @@ object DownloadStore {
                 partFilePath = obj.optString("part", ""),
                 outputUriOrPath = obj.optString("out").takeIf { it.isNotEmpty() },
                 sha256Hex = obj.optString("sha").takeIf { it.isNotEmpty() },
+                md5Hex = obj.optString("md5").takeIf { it.isNotEmpty() },
                 createdAtMs = obj.optLong("cts", System.currentTimeMillis()),
                 completedAtMs = if (obj.has("dts")) obj.optLong("dts") else null
             )

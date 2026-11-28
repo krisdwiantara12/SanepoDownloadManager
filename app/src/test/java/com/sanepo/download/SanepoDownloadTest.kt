@@ -285,7 +285,10 @@ class SanepoDownloadTest {
             totalBytes = 2000L,
             downloadedBytes = 750L,
             supportsResume = true,
+            isHlsStream = false,
+            hlsCompletedChunks = 42,
             requestedConnections = 2,
+            priorityBoost = 999999L,
             segments = listOf(
                 SegmentState(0, 0L, 999L, 500L),
                 SegmentState(1, 1000L, 1999L, 250L)
@@ -294,19 +297,42 @@ class SanepoDownloadTest {
             retryCount = 2,
             nextRetryAtMs = 123456789L,
             partFilePath = "/tmp/task123.sdm.part",
-            sha256Hex = "a".repeat(64)
+            sha256Hex = "a".repeat(64),
+            md5Hex = "b".repeat(32)
         )
         val encoded = DownloadStore.encodeTaskJson(orig)
         val decoded = requireNotNull(DownloadStore.decodeTaskJson(encoded))
         assertEquals(orig.id, decoded.id)
         assertEquals(orig.referer, decoded.referer)
         assertEquals(DownloadStatus.PAUSED_WAITING_NETWORK, decoded.status)
+        assertEquals(42, decoded.hlsCompletedChunks)
+        assertEquals(999999L, decoded.priorityBoost)
         assertEquals(2, decoded.retryCount)
         assertEquals(123456789L, decoded.nextRetryAtMs)
         assertEquals(750L, decoded.downloadedBytes)
         assertEquals(2, decoded.segments.size)
         assertEquals(250L, decoded.segments[1].downloadedBytes)
         assertEquals(orig.sha256Hex, decoded.sha256Hex)
+        assertEquals(orig.md5Hex, decoded.md5Hex)
+    }
+
+    @Test
+    fun muxedAudioVideoStreamsOutrankVideoOnlyAdaptiveAndAdHostsBlocked() {
+        val mixedYtHtml = """
+            <html><body><script>
+            var ytInitialPlayerResponse = {"videoDetails":{"title":"Sample Clip"},"streamingData":{"adaptiveFormats":[{"itag":137,"url":"https://rr1.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4","mimeType":"video/mp4","qualityLabel":"1080p","contentLength":"25000000"}],"formats":[{"itag":18,"url":"https://rr1.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4","mimeType":"video/mp4","qualityLabel":"360p","contentLength":"5000000"}]}};
+            </script></body></html>
+        """.trimIndent()
+        val parsed = SocialMediaExtractor.extractFromHtml("https://www.youtube.com/watch?v=test123", mixedYtHtml)
+        assertTrue(parsed.streams.isNotEmpty())
+        assertTrue("Default selected stream should include audio", parsed.streams.first().hasAudioTrack)
+
+        assertEquals(
+            "https://video.fbcdn.net/v/reel.mp4?a=1&b=2",
+            SocialMediaExtractor.unescapeExtractedUrl("""https:\x2F\x2Fvideo.fbcdn.net&#x2F;v&#x2F;reel.mp4?a=1\x26b=2""")
+        )
+        assertTrue(HttpConnectionHelper.isLikelyPopupAdHost("https://cdn.popads.net/pop.js"))
+        assertFalse(HttpConnectionHelper.isLikelyPopupAdHost("https://www.youtube.com/watch?v=123"))
     }
 
     @Test

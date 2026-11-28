@@ -1,12 +1,12 @@
 {
-  "tagName": "v1.2.0",
-  "releaseName": "Sanepo Download Manager v1.2.0",
-  "body": "v1.2.0: Deteksi video media sosial (YouTube, YouTube Shorts, Facebook Reels/Watch, Instagram Reels, TikTok, X/Twitter, Threads, Reddit, Vimeo, Dailymotion, Pinterest, SnackVideo) langsung lewat berbagi tautan maupun sniffer Browser internal real-time (JS Fetch/XHR/DOM + CDN stream interceptor), serta deteksi universal berkas .zip dan seluruh ekstensi berkas lewat MIME Intent, probe HTTP, dan filter ekstensi Pindai Semua Link.",
-  "publishedAt": "2026-11-28T18:11:00Z",
+  "tagName": "v1.3.0",
+  "releaseName": "Sanepo Download Manager v1.3.0",
+  "body": "v1.3.0: Perbaikan 10 bug penting (aturan R8/ProGuard JavascriptInterface WebView, indeks resume HLS akurat + 3x auto-retry per potongan, pengurutan prioritas stream video+audio, deteksi clipboard Android 10+ via onWindowFocusChanged, baca judul SPA real-time saat gulir Reels/Shorts/TikTok, hapus MediaStore content://, dan cek keutuhan file sebelum buka), serta 4 fitur baru bermanfaat (Cari & Urutkan Antrean, Mode Browser Desktop PC + Blokir Pop-up Iklan, Verifikasi Ganda MD5 + SHA-256 & Hapus Beserta File, serta Prioritaskan Antrean & Salin URL/Hash).",
+  "publishedAt": "2026-11-28T21:26:00Z",
   "htmlUrl": "https://github.com/krisdwiantara12/SanepoDownloadManager/releases",
   "isPreRelease": false,
-  "apkAssetName": "SanepoDownloadManager-v1.2.0.apk",
-  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.2.0.apk",
-  "apkSizeBytes": 905217,
-  "expectedSha256": "0139ed4f6e45e7ed67d278b346df38799b5d5959d6190d095ad70decaf5ca7fb"
+  "apkAssetName": "SanepoDownloadManager-v1.3.0.apk",
+  "apkDownloadUrl": "https://raw.githubusercontent.com/krisdwiantara12/SanepoDownloadManager/main/releases/SanepoDownloadManager-v1.3.0.apk",
+  "apkSizeBytes": 932876,
+  "expectedSha256": "2bc96521455159c97eb9b249c54dd5a653105ea48e766d72266640566ce6ea2b"
 }

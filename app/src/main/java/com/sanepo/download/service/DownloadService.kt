@@ -449,6 +449,21 @@ class DownloadService : Service() {
         checkSchedulesAndPumpQueue()
     }
 
+    fun prioritizeTask(taskId: String) {
+        val boostValue = System.currentTimeMillis()
+        DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = true) {
+            copy(
+                priorityBoost = boostValue,
+                status = if (status == DownloadStatus.PAUSED || status == DownloadStatus.SCHEDULED) DownloadStatus.QUEUED else status,
+                scheduledAtMs = null,
+                nextRetryAtMs = null,
+                errorMessage = null
+            )
+        }
+        wakeupIfNeeded(this)
+        checkSchedulesAndPumpQueue()
+    }
+
     fun deleteTask(taskId: String, deleteOutputFile: Boolean) {
         val oldRunner = activeRunners.remove(taskId)
         oldRunner?.cancelAndDelete()
@@ -532,7 +547,10 @@ class DownloadService : Service() {
         var earliestFutureRetryMs: Long? = null
         val queuedCandidates = DownloadStore.getTasksSorted()
             .filter { it.status == DownloadStatus.QUEUED && !activeRunners.containsKey(it.id) }
-            .sortedBy { it.createdAtMs }
+            .sortedWith(
+                compareByDescending<DownloadTask> { it.priorityBoost }
+                    .thenBy { it.createdAtMs }
+            )
 
         for (candidate in queuedCandidates) {
             val retryAt = candidate.nextRetryAtMs
@@ -603,8 +621,10 @@ class DownloadService : Service() {
 
     private fun scheduleIdleShutdownIfQuiet() {
         mainHandler.removeCallbacks(idleShutdownRunnable)
+        val settings = DownloadStore.getSettings()
+        val delayMs = if (settings.stopWhenQueueDone) 900L else 4000L
         if (activeRunners.isEmpty() && !hasImmediateRunnableTasks()) {
-            mainHandler.postDelayed(idleShutdownRunnable, 1200L)
+            mainHandler.postDelayed(idleShutdownRunnable, delayMs)
         }
     }
 

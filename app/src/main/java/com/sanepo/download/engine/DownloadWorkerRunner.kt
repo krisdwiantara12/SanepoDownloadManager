@@ -730,7 +730,7 @@ class DownloadWorkerRunner(
         }
 
         val visualBins = minOf(16, mediaSegs.size)
-        val resumeIndex = task.segments.firstOrNull()?.downloadedBytes?.toInt()?.coerceIn(0, mediaSegs.size) ?: 0
+        val resumeIndex = task.hlsCompletedChunks.coerceIn(0, mediaSegs.size)
         val alreadyWrittenBytes = if (resumeIndex > 0 && partFile.exists()) partFile.length() else 0L
         if (alreadyWrittenBytes == 0L && partFile.exists()) partFile.delete()
 
@@ -738,6 +738,7 @@ class DownloadWorkerRunner(
         val keyCache = HashMap<String, ByteArray>()
         var lastTickMs = System.currentTimeMillis()
         var bytesInTick = 0L
+        var completedChunksSoFar = resumeIndex
         val streamBuf = ByteArray(32 * 1024)
 
         FileOutputStream(partFile, alreadyWrittenBytes > 0L).use { outStream ->
@@ -751,96 +752,114 @@ class DownloadWorkerRunner(
             for (idx in resumeIndex until mediaSegs.size) {
                 if (cancelled.get()) break
                 val seg = mediaSegs[idx]
-                var segConn: HttpURLConnection? = null
-                try {
-                    val (opened, _) = HttpConnectionHelper.openWithRedirects(
-                        initialUrl = seg.url,
-                        referer = task.referer,
-                        cookieHeader = task.cookieHeader,
-                        userAgent = task.userAgent
-                    )
-                    segConn = opened
-                    val code = opened.responseCode
-                    if (code == 408 || code == 429 || code in 500..504) {
-                        throw TransientHttpException(code, "Segmen video #${idx + 1} tertunda (HTTP $code)")
+                var segAttempts = 0
+                var segDone = false
+                while (!cancelled.get() && !segDone) {
+                    var segConn: HttpURLConnection? = null
+                    val bytesBeforeSeg = totalBytesWritten
+                    try {
+                        val (opened, _) = HttpConnectionHelper.openWithRedirects(
+                            initialUrl = seg.url,
+                            referer = task.referer,
+                            cookieHeader = task.cookieHeader,
+                            userAgent = task.userAgent
+                        )
+                        segConn = opened
+                        val code = opened.responseCode
+                        if (code == 408 || code == 429 || code in 500..504) {
+                            throw TransientHttpException(code, "Segmen video #${idx + 1} tertunda (HTTP $code)")
+                        }
+                        if (code !in 200..299) {
+                            throw IllegalStateException("Segmen video #${idx + 1} gagal (HTTP $code)")
+                        }
+
+                        val keyInfo = seg.keyInfo
+                        val sourceStream: InputStream = if (keyInfo != null && keyInfo.method == "AES-128" && keyInfo.keyUri != null) {
+                            val keyData = keyCache[keyInfo.keyUri] ?: fetchBytes(keyInfo.keyUri, task).also {
+                                keyCache[keyInfo.keyUri] = it
+                            }
+                            val iv = keyInfo.ivBytes ?: HlsPlaylistParser.sequenceToIvBytes(seg.mediaSequence)
+                            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                                init(Cipher.DECRYPT_MODE, SecretKeySpec(keyData, "AES"), IvParameterSpec(iv))
+                            }
+                            CipherInputStream(opened.inputStream, cipher)
+                        } else {
+                            opened.inputStream
+                        }
+
+                        sourceStream.use { input ->
+                            while (!cancelled.get()) {
+                                val n = input.read(streamBuf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                speedLimiter.consume(n)
+                                outStream.write(streamBuf, 0, n)
+                                totalBytesWritten += n
+                                bytesInTick += n
+                            }
+                        }
+                        if (cancelled.get()) {
+                            // Truncate partially written aborted chunk cleanly so resume index remains exact
+                            outStream.flush()
+                            outStream.channel.truncate(bytesBeforeSeg)
+                            totalBytesWritten = bytesBeforeSeg
+                            break
+                        }
+                        segDone = true
+                        completedChunksSoFar = idx + 1
+                    } catch (t: Throwable) {
+                        outStream.flush()
+                        outStream.channel.truncate(bytesBeforeSeg)
+                        totalBytesWritten = bytesBeforeSeg
+                        segAttempts++
+                        if (cancelled.get() || !isTransientNetworkError(t) || segAttempts >= 3) throw t
+                        try {
+                            Thread.sleep(700L * segAttempts)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    } finally {
+                        segConn?.disconnect()
                     }
-                    if (code !in 200..299) {
-                        throw IllegalStateException("Segmen video #${idx + 1} gagal (HTTP $code)")
+                }
+                if (cancelled.get()) break
+
+                val now = System.currentTimeMillis()
+                if (now - lastTickMs >= 280L || idx == mediaSegs.lastIndex) {
+                    val dtSec = maxOf(0.1, (now - lastTickMs) / 1000.0)
+                    val speed = (bytesInTick / dtSec).toLong()
+                    lastTickMs = now
+                    bytesInTick = 0L
+                    val completedChunks = completedChunksSoFar
+                    val activeBin = ((completedChunks * visualBins) / mediaSegs.size).coerceIn(0, visualBins - 1)
+                    val visualSegs = (0 until visualBins).map { binIdx ->
+                        val binEndChunk = ((binIdx + 1) * mediaSegs.size) / visualBins
+                        val filled = completedChunks >= binEndChunk
+                        SegmentState(
+                            index = binIdx,
+                            startByte = 0L,
+                            endByte = 1L,
+                            downloadedBytes = if (filled) 2L else if (activeBin == binIdx) 1L else 0L,
+                            active = (activeBin == binIdx && completedChunks < mediaSegs.size)
+                        )
                     }
 
-                    val keyInfo = seg.keyInfo
-                    val sourceStream: InputStream = if (keyInfo != null && keyInfo.method == "AES-128" && keyInfo.keyUri != null) {
-                        val keyData = keyCache[keyInfo.keyUri] ?: fetchBytes(keyInfo.keyUri, task).also {
-                            keyCache[keyInfo.keyUri] = it
-                        }
-                        val iv = keyInfo.ivBytes ?: HlsPlaylistParser.sequenceToIvBytes(seg.mediaSequence)
-                        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
-                            init(Cipher.DECRYPT_MODE, SecretKeySpec(keyData, "AES"), IvParameterSpec(iv))
-                        }
-                        CipherInputStream(opened.inputStream, cipher)
-                    } else {
-                        opened.inputStream
+                    val estTotal = if (completedChunks > 0) {
+                        (totalBytesWritten * mediaSegs.size) / completedChunks
+                    } else -1L
+                    val eta = if (estTotal > totalBytesWritten && speed > 0L) (estTotal - totalBytesWritten) / speed else -1L
+                    DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
+                        copy(
+                            totalBytes = estTotal,
+                            downloadedBytes = totalBytesWritten,
+                            hlsCompletedChunks = completedChunks,
+                            speedBytesPerSec = speed,
+                            etaSeconds = eta,
+                            retryCount = 0,
+                            activeConnections = 1,
+                            segments = visualSegs
+                        )
                     }
-
-                    sourceStream.use { input ->
-                        while (!cancelled.get()) {
-                            val n = input.read(streamBuf)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            speedLimiter.consume(n)
-                            outStream.write(streamBuf, 0, n)
-                            totalBytesWritten += n
-                            bytesInTick += n
-                        }
-                    }
-                    if (cancelled.get()) break
-
-                    val now = System.currentTimeMillis()
-                    if (now - lastTickMs >= 280L || idx == mediaSegs.lastIndex) {
-                        val dtSec = maxOf(0.1, (now - lastTickMs) / 1000.0)
-                        val speed = (bytesInTick / dtSec).toLong()
-                        lastTickMs = now
-                        bytesInTick = 0L
-                        val completedChunks = idx + 1
-                        val visualSegs = (0 until visualBins).map { binIdx ->
-                            val binEndChunk = ((binIdx + 1) * mediaSegs.size) / visualBins
-                            val filled = completedChunks >= binEndChunk
-                            SegmentState(
-                                index = binIdx,
-                                startByte = 0L,
-                                endByte = 1L,
-                                downloadedBytes = if (filled) 2L else if ((completedChunks * visualBins) / mediaSegs.size == binIdx) 1L else 0L,
-                                active = (completedChunks * visualBins) / mediaSegs.size == binIdx
-                            )
-                        }
-                        val checkpointSegs = if (visualSegs.isNotEmpty()) {
-                            listOf(
-                                visualSegs.first().copy(
-                                    startByte = 0L,
-                                    endByte = mediaSegs.size.toLong(),
-                                    downloadedBytes = completedChunks.toLong()
-                                )
-                            ) + visualSegs.drop(1)
-                        } else emptyList()
-
-                        val estTotal = if (completedChunks > 0) {
-                            (totalBytesWritten * mediaSegs.size) / completedChunks
-                        } else -1L
-                        val eta = if (estTotal > totalBytesWritten && speed > 0L) (estTotal - totalBytesWritten) / speed else -1L
-                        DownloadStore.mutateTask(taskId, saveToDisk = true, forceUi = false) {
-                            copy(
-                                totalBytes = estTotal,
-                                downloadedBytes = totalBytesWritten,
-                                speedBytesPerSec = speed,
-                                etaSeconds = eta,
-                                retryCount = 0,
-                                activeConnections = 1,
-                                segments = checkpointSegs
-                            )
-                        }
-                    }
-                } finally {
-                    segConn?.disconnect()
                 }
             }
             outStream.flush()
@@ -851,6 +870,8 @@ class DownloadWorkerRunner(
                 copy(
                     status = pauseTargetStatus,
                     errorMessage = pauseReasonNote,
+                    downloadedBytes = totalBytesWritten,
+                    hlsCompletedChunks = completedChunksSoFar,
                     speedBytesPerSec = 0L,
                     etaSeconds = -1L,
                     activeConnections = 0
@@ -884,7 +905,7 @@ class DownloadWorkerRunner(
         }
         val latest = DownloadStore.getTaskById(taskId) ?: task
         val finalSize = partFile.length()
-        val (publishedTarget, sha256) = StorageExportHelper.publishAndHashSinglePass(
+        val published = StorageExportHelper.publishAndHashSinglePass(
             context = context,
             partFile = partFile,
             desiredName = latest.fileName,
@@ -902,8 +923,9 @@ class DownloadWorkerRunner(
                 errorMessage = null,
                 activeConnections = 0,
                 status = DownloadStatus.COMPLETED,
-                outputUriOrPath = publishedTarget,
-                sha256Hex = sha256,
+                outputUriOrPath = published.uriOrPath,
+                sha256Hex = published.sha256Hex,
+                md5Hex = published.md5Hex,
                 completedAtMs = System.currentTimeMillis(),
                 segments = segments.map { it.copy(active = false) }
             )

@@ -16,6 +16,12 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
 
+data class PublishedFileResult(
+    val uriOrPath: String,
+    val sha256Hex: String,
+    val md5Hex: String
+)
+
 object StorageExportHelper {
 
     fun partsDirectory(context: Context): File {
@@ -77,22 +83,27 @@ object StorageExportHelper {
         }
     }
 
-    fun computeSha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
+    fun computeHashes(file: File): Pair<String, String> {
+        val sha = MessageDigest.getInstance("SHA-256")
+        val md5 = MessageDigest.getInstance("MD5")
         val buf = ByteArray(64 * 1024)
         FileInputStream(file).use { input ->
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
-                if (n > 0) digest.update(buf, 0, n)
+                if (n > 0) {
+                    sha.update(buf, 0, n)
+                    md5.update(buf, 0, n)
+                }
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return sha.digest().joinToString("") { "%02x".format(it) } to
+            md5.digest().joinToString("") { "%02x".format(it) }
     }
 
     /**
-     * Publishes finished temp part into public Downloads/SanepoDM/<Category>/ while computing SHA-256
-     * in a single streaming pass (eliminates 50% post-download flash read overhead).
+     * Publishes finished temp part into public Downloads/SanepoDM/<Category>/ while computing SHA-256 and MD5
+     * simultaneously in a single streaming read pass (50% less storage I/O & battery usage).
      */
     fun publishAndHashSinglePass(
         context: Context,
@@ -100,7 +111,7 @@ object StorageExportHelper {
         desiredName: String,
         mimeType: String,
         category: DownloadCategory
-    ): Pair<String, String> {
+    ): PublishedFileResult {
         val safeName = DownloadUtils.sanitizeFileName(desiredName)
         val effectiveMime = resolveEffectiveMimeType(safeName, mimeType)
 
@@ -116,7 +127,8 @@ object StorageExportHelper {
             val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             if (itemUri != null) {
                 try {
-                    val digest = MessageDigest.getInstance("SHA-256")
+                    val sha = MessageDigest.getInstance("SHA-256")
+                    val md5 = MessageDigest.getInstance("MD5")
                     resolver.openOutputStream(itemUri)?.use { out ->
                         FileInputStream(partFile).use { input ->
                             val buf = ByteArray(64 * 1024)
@@ -124,19 +136,21 @@ object StorageExportHelper {
                                 val n = input.read(buf)
                                 if (n < 0) break
                                 if (n > 0) {
-                                    digest.update(buf, 0, n)
+                                    sha.update(buf, 0, n)
+                                    md5.update(buf, 0, n)
                                     out.write(buf, 0, n)
                                 }
                             }
                             out.flush()
                         }
                     } ?: throw IllegalStateException("Gagal membuka keluaran MediaStore")
-                    val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
+                    val shaHex = sha.digest().joinToString("") { "%02x".format(it) }
+                    val md5Hex = md5.digest().joinToString("") { "%02x".format(it) }
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(itemUri, values, null, null)
                     partFile.delete()
-                    return itemUri.toString() to shaHex
+                    return PublishedFileResult(itemUri.toString(), shaHex, md5Hex)
                 } catch (t: Throwable) {
                     try {
                         resolver.delete(itemUri, null, null)
@@ -147,17 +161,17 @@ object StorageExportHelper {
             }
         }
 
-        // Legacy API 23-28 direct Downloads path (or fallback if MediaStore unavailable)
         @Suppress("DEPRECATION")
         val rootDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         val targetDir = File(rootDownloads, "SanepoDM/${category.subFolder}").apply { mkdirs() }
         val destFile = resolveUniqueFile(targetDir, safeName)
         if (partFile.renameTo(destFile)) {
-            val shaHex = computeSha256(destFile)
-            return destFile.absolutePath to shaHex
+            val (shaHex, md5Hex) = computeHashes(destFile)
+            return PublishedFileResult(destFile.absolutePath, shaHex, md5Hex)
         }
 
-        val digest = MessageDigest.getInstance("SHA-256")
+        val sha = MessageDigest.getInstance("SHA-256")
+        val md5 = MessageDigest.getInstance("MD5")
         FileInputStream(partFile).use { input ->
             FileOutputStream(destFile).use { out ->
                 val buf = ByteArray(64 * 1024)
@@ -165,7 +179,8 @@ object StorageExportHelper {
                     val n = input.read(buf)
                     if (n < 0) break
                     if (n > 0) {
-                        digest.update(buf, 0, n)
+                        sha.update(buf, 0, n)
+                        md5.update(buf, 0, n)
                         out.write(buf, 0, n)
                     }
                 }
@@ -173,8 +188,35 @@ object StorageExportHelper {
             }
         }
         partFile.delete()
-        val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
-        return destFile.absolutePath to shaHex
+        val shaHex = sha.digest().joinToString("") { "%02x".format(it) }
+        val md5Hex = md5.digest().joinToString("") { "%02x".format(it) }
+        return PublishedFileResult(destFile.absolutePath, shaHex, md5Hex)
+    }
+
+    fun doesPublishedOutputExist(context: Context, uriOrPath: String?): Boolean {
+        if (uriOrPath.isNullOrBlank()) return false
+        return try {
+            if (uriOrPath.startsWith("content://")) {
+                context.contentResolver.openAssetFileDescriptor(Uri.parse(uriOrPath), "r")?.use { true } ?: false
+            } else {
+                File(uriOrPath).exists()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun deletePublishedOutput(context: Context, uriOrPath: String?): Boolean {
+        if (uriOrPath.isNullOrBlank()) return false
+        return try {
+            if (uriOrPath.startsWith("content://")) {
+                context.contentResolver.delete(Uri.parse(uriOrPath), null, null) > 0
+            } else {
+                File(uriOrPath).delete()
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun resolveUniqueFile(dir: File, desiredName: String): File {
@@ -202,11 +244,11 @@ object StorageExportHelper {
         fileName: String = ""
     ): Intent? {
         return try {
+            if (!doesPublishedOutputExist(context, uriOrPath)) return null
             val uri = if (uriOrPath.startsWith("content://")) {
                 Uri.parse(uriOrPath)
             } else {
                 val f = File(uriOrPath)
-                if (!f.exists()) return null
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
             }
             val effectiveMime = resolveEffectiveMimeType(

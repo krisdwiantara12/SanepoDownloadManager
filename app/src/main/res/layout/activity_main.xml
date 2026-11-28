@@ -172,6 +172,47 @@
                     android:text="Segmen: 8 | Antrean Maks: 2 | Semua Jaringan | Batas: Tanpa Batas"
                     android:textColor="@color/ink_secondary"
                     android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/etSearchDownloads"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_input_well"
+                        android:hint="Cari nama berkas, ekstensi, atau URL..."
+                        android:imeOptions="actionSearch"
+                        android:inputType="text"
+                        android:maxLines="1"
+                        android:minHeight="48dp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:singleLine="true"
+                        android:textColor="@color/ink_primary"
+                        android:textColorHint="@color/ink_secondary"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnSortDownloads"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_keycap_btn"
+                        android:minHeight="48dp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:text="Urut: Terbaru"
+                        android:textAllCaps="false"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
             </LinearLayout>
 
             <!-- Horizontal Category Filter Strip -->
@@ -326,6 +367,18 @@
                     android:textColor="@color/ink_primary"
                     android:textColorHint="@color/ink_secondary"
                     android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnToggleDesktopMode"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:layout_marginEnd="4dp"
+                    android:background="@drawable/bg_keycap_btn"
+                    android:text="HP"
+                    android:textAllCaps="false"
+                    android:textColor="@color/ink_primary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
 
                 <ImageButton
                     android:id="@+id/btnWebRefresh"
@@ -506,10 +559,12 @@
                         android:textStyle="bold" />
 
                     <TextView
+                        android:id="@+id/tvStorageFreeInfo"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="Disimpan rapi di folder Download/SanepoDM/"
+                        android:fontFamily="monospace"
+                        android:text="Disimpan di Download/SanepoDM/"
                         android:textColor="@color/ink_secondary"
                         android:textSize="12sp" />
 
@@ -719,6 +774,15 @@
                         android:textColor="@color/ink_primary"
                         android:textSize="13sp" />
 
+                    <CheckBox
+                        android:id="@+id/cbPopupBlocker"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="Blokir jendela pop-up dan pengalihan iklan saat mencari link di Browser"
+                        android:textColor="@color/ink_primary"
+                        android:textSize="13sp" />
+
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -788,17 +852,37 @@
                             android:textStyle="bold" />
                     </LinearLayout>
 
-                    <Button
-                        android:id="@+id/btnClearCompletedList"
+                    <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="10dp"
-                        android:background="@drawable/bg_keycap_btn"
-                        android:minHeight="48dp"
-                        android:text="Bersihkan Riwayat Unduhan Selesai"
-                        android:textAllCaps="false"
-                        android:textColor="@color/ink_secondary"
-                        android:textSize="12sp" />
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btnClearCompletedList"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_keycap_btn"
+                            android:minHeight="48dp"
+                            android:text="Bersihkan Selesai"
+                            android:textAllCaps="false"
+                            android:textColor="@color/ink_secondary"
+                            android:textSize="12sp" />
+
+                        <Button
+                            android:id="@+id/btnClearFailedList"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_keycap_btn"
+                            android:minHeight="48dp"
+                            android:text="Bersihkan Gagal"
+                            android:textAllCaps="false"
+                            android:textColor="@color/status_err"
+                            android:textSize="12sp" />
+                    </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
         </ScrollView>
